@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -23,15 +24,38 @@ func (h *Handler) Health(w http.ResponseWriter, r *http.Request) {
 	}})
 }
 
-func atoiDef(s string, def int) int {
+func parsePage(values url.Values) (int, int, error) {
+	page, err := parseInt(values.Get("page"), 1, 1, 0)
+	if err != nil {
+		return 0, 0, err
+	}
+	pageSize, err := parseInt(values.Get("page_size"), 10, 1, 100)
+	if err != nil {
+		return 0, 0, err
+	}
+	return page, pageSize, nil
+}
+
+func parseInt(s string, def, min, max int) (int, error) {
 	if s == "" {
-		return def
+		return def, nil
 	}
 	n, err := strconv.Atoi(s)
-	if err != nil {
-		return def
+	if err != nil || n < min || (max > 0 && n > max) {
+		return 0, ErrInvalidParam
 	}
-	return n
+	return n, nil
+}
+
+func parseOptionalID(s string) (int64, error) {
+	if s == "" {
+		return 0, nil
+	}
+	id, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, ErrInvalidParam
+	}
+	return id, nil
 }
 
 func pathID(r *http.Request) (int64, error) {
@@ -49,12 +73,20 @@ func pathID(r *http.Request) (int64, error) {
 	return id, nil
 }
 
-func parseBoolPtr(s string) *bool {
+func parseBoolPtr(s string) (*bool, error) {
 	if s == "" {
-		return nil
+		return nil, nil
 	}
-	b := s == "1" || strings.EqualFold(s, "true")
-	return &b
+	var b bool
+	switch {
+	case s == "1" || strings.EqualFold(s, "true"):
+		b = true
+	case s == "0" || strings.EqualFold(s, "false"):
+		b = false
+	default:
+		return nil, ErrInvalidParam
+	}
+	return &b, nil
 }
 
 // ---------- Categories ----------
@@ -133,16 +165,25 @@ func (h *Handler) DeleteCategory(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) ListUsers(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	status := q.Get("status")
-	if status == "enabled" || status == "disabled" {
-		// keep as-is; ListUsers interprets these
-	} else {
-		status = ""
+	if status != "" && status != "enabled" && status != "disabled" {
+		WriteError(w, ErrInvalidParam)
+		return
+	}
+	userID, err := parseOptionalID(q.Get("user_id"))
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	page, pageSize, err := parsePage(q)
+	if err != nil {
+		WriteError(w, err)
+		return
 	}
 	res, err := h.svc.ListUsers(r.Context(), BorrowQuery{
 		Status:   status,
-		UserID:   int64(atoiDef(q.Get("user_id"), 0)),
-		Page:     atoiDef(q.Get("page"), 1),
-		PageSize: atoiDef(q.Get("page_size"), 10),
+		UserID:   userID,
+		Page:     page,
+		PageSize: pageSize,
 	})
 	if err != nil {
 		WriteError(w, err)
@@ -215,13 +256,35 @@ func (h *Handler) DeleteUser(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) ListTools(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	catID, _ := strconv.ParseInt(q.Get("category_id"), 10, 64)
+	catID, err := parseOptionalID(q.Get("category_id"))
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	available, err := parseBoolPtr(q.Get("available"))
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	page, pageSize, err := parsePage(q)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	if sortBy := q.Get("sort_by"); sortBy != "" && sortBy != "name" && sortBy != "total" && sortBy != "available" && sortBy != "created_at" {
+		WriteError(w, ErrInvalidParam)
+		return
+	}
+	if order := q.Get("order"); order != "" && !strings.EqualFold(order, "asc") && !strings.EqualFold(order, "desc") {
+		WriteError(w, ErrInvalidParam)
+		return
+	}
 	res, err := h.svc.ListTools(r.Context(), ToolQuery{
 		Name:       q.Get("name"),
 		CategoryID: catID,
-		Available:  parseBoolPtr(q.Get("available")),
-		Page:       atoiDef(q.Get("page"), 1),
-		PageSize:   atoiDef(q.Get("page_size"), 10),
+		Available:  available,
+		Page:       page,
+		PageSize:   pageSize,
 		SortBy:     q.Get("sort_by"),
 		Order:      q.Get("order"),
 	})
@@ -296,15 +359,29 @@ func (h *Handler) DeleteTool(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) ListBorrows(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	uid, _ := strconv.ParseInt(q.Get("user_id"), 10, 64)
-	tid, _ := strconv.ParseInt(q.Get("tool_id"), 10, 64)
+	uid, err := parseOptionalID(q.Get("user_id"))
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	tid, err := parseOptionalID(q.Get("tool_id"))
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	page, pageSize, err := parsePage(q)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
 	status := q.Get("status")
-	if status != "borrowed" && status != "returned" {
-		status = ""
+	if status != "" && status != "borrowed" && status != "returned" {
+		WriteError(w, ErrInvalidParam)
+		return
 	}
 	res, err := h.svc.ListBorrows(r.Context(), BorrowQuery{
 		Status: status, UserID: uid, ToolID: tid,
-		Page: atoiDef(q.Get("page"), 1), PageSize: atoiDef(q.Get("page_size"), 10),
+		Page: page, PageSize: pageSize,
 	})
 	if err != nil {
 		WriteError(w, err)
@@ -395,15 +472,29 @@ func readJSONOptional(r *http.Request, v any) error {
 
 func (h *Handler) ListReservations(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	uid, _ := strconv.ParseInt(q.Get("user_id"), 10, 64)
-	tid, _ := strconv.ParseInt(q.Get("tool_id"), 10, 64)
+	uid, err := parseOptionalID(q.Get("user_id"))
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	tid, err := parseOptionalID(q.Get("tool_id"))
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	page, pageSize, err := parsePage(q)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
 	status := q.Get("status")
-	if status != "pending" && status != "cancelled" && status != "fulfilled" {
-		status = ""
+	if status != "" && status != "pending" && status != "cancelled" && status != "fulfilled" {
+		WriteError(w, ErrInvalidParam)
+		return
 	}
 	res, err := h.svc.ListReservations(r.Context(), ReservationQuery{
 		Status: status, UserID: uid, ToolID: tid,
-		Page: atoiDef(q.Get("page"), 1), PageSize: atoiDef(q.Get("page_size"), 10),
+		Page: page, PageSize: pageSize,
 	})
 	if err != nil {
 		WriteError(w, err)
@@ -494,7 +585,11 @@ func (h *Handler) StatsOverdue(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) StatsPopularTools(w http.ResponseWriter, r *http.Request) {
-	limit := atoiDef(r.URL.Query().Get("limit"), 10)
+	limit, err := parseInt(r.URL.Query().Get("limit"), 10, 1, 100)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
 	items, err := h.svc.StatsPopularTools(r.Context(), limit)
 	if err != nil {
 		WriteError(w, err)
@@ -507,7 +602,17 @@ func (h *Handler) StatsPopularTools(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) ListLogs(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	res, err := h.svc.ListLogs(r.Context(), atoiDef(q.Get("page"), 1), atoiDef(q.Get("page_size"), 20))
+	page, err := parseInt(q.Get("page"), 1, 1, 0)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	pageSize, err := parseInt(q.Get("page_size"), 20, 1, 100)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	res, err := h.svc.ListLogs(r.Context(), page, pageSize)
 	if err != nil {
 		WriteError(w, err)
 		return

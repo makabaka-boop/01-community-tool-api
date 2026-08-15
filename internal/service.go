@@ -152,12 +152,21 @@ func (s *Service) UpdateCategory(ctx context.Context, id int64, in CategoryInput
 }
 
 func (s *Service) DeleteCategory(ctx context.Context, id int64) error {
-	// Soft delete; tools keep their historical category_id.
-	_, err := s.db.ExecContext(ctx, "UPDATE categories SET deleted_at=? WHERE id=? AND deleted_at=''", nowTS(), id)
-	if err == nil {
-		s.audit2(ctx, "delete", "category", id, "")
-	}
-	return err
+	return s.txRun(ctx, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, "UPDATE categories SET deleted_at=? WHERE id=? AND deleted_at=''", nowTS(), id)
+		if err != nil {
+			return err
+		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if changed == 0 {
+			return ErrNotFound
+		}
+		s.audit(tx, "delete", "category", id, "")
+		return nil
+	})
 }
 
 // audit2 logs outside a transaction (for simple CRUD).
@@ -270,11 +279,22 @@ func (s *Service) UpdateUser(ctx context.Context, id int64, in UserInput) (User,
 }
 
 func (s *Service) DeleteUser(ctx context.Context, id int64) error {
-	_, err := s.db.ExecContext(ctx, "UPDATE users SET deleted_at=?, updated_at=? WHERE id=? AND deleted_at=''", nowTS(), nowTS(), id)
-	if err == nil {
-		s.audit2(ctx, "delete", "user", id, "")
-	}
-	return err
+	return s.txRun(ctx, func(tx *sql.Tx) error {
+		ts := nowTS()
+		result, err := tx.ExecContext(ctx, "UPDATE users SET deleted_at=?, updated_at=? WHERE id=? AND deleted_at=''", ts, ts, id)
+		if err != nil {
+			return err
+		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if changed == 0 {
+			return ErrNotFound
+		}
+		s.audit(tx, "delete", "user", id, "")
+		return nil
+	})
 }
 
 // ---------- Tools ----------
@@ -363,13 +383,16 @@ func (s *Service) CreateTool(ctx context.Context, in ToolInput) (Tool, error) {
 	if in.CategoryID == 0 {
 		return Tool{}, NewAppError(CodeInvalidParam, 400, "分类ID不能为空")
 	}
+	if _, err := s.GetCategory(ctx, in.CategoryID); err != nil {
+		return Tool{}, err
+	}
 	if in.Total < 1 {
 		in.Total = 1
 	}
 	ts := nowTS()
 	res, err := s.db.ExecContext(ctx,
-		"INSERT INTO tools(name, category_id, total, available, description, created_at, updated_at, deleted_at) VALUES(?,?,?,?,?,?,'','')",
-		strings.TrimSpace(in.Name), in.CategoryID, in.Total, in.Total, in.Description, ts)
+		"INSERT INTO tools(name, category_id, total, available, description, created_at, updated_at, deleted_at) VALUES(?,?,?,?,?,?,?,'')",
+		strings.TrimSpace(in.Name), in.CategoryID, in.Total, in.Total, in.Description, ts, ts)
 	if err != nil {
 		return Tool{}, err
 	}
@@ -389,16 +412,20 @@ func (s *Service) UpdateTool(ctx context.Context, id int64, in ToolInput) (Tool,
 	if in.CategoryID == 0 {
 		in.CategoryID = existing.CategoryID
 	}
-	// total may change; available adjusts by the same delta, but never below 0.
+	if _, err := s.GetCategory(ctx, in.CategoryID); err != nil {
+		return Tool{}, err
+	}
+	// Items that are borrowed, reserved, or otherwise unavailable cannot be
+	// removed by lowering total inventory.
 	newTotal := in.Total
 	if newTotal < 1 {
 		newTotal = existing.Total
 	}
-	delta := newTotal - existing.Total
-	newAvailable := existing.Available + delta
-	if newAvailable < 0 {
-		newAvailable = 0
+	occupied := existing.Total - existing.Available
+	if newTotal < occupied {
+		return Tool{}, NewAppError(CodeConflict, 409, fmt.Sprintf("工具已有 %d 件被占用，总库存不能低于该数量", occupied))
 	}
+	newAvailable := newTotal - occupied
 	_, err = s.db.ExecContext(ctx,
 		"UPDATE tools SET name=?, category_id=?, total=?, available=?, description=?, updated_at=? WHERE id=? AND deleted_at=''",
 		strings.TrimSpace(in.Name), in.CategoryID, newTotal, newAvailable, in.Description, nowTS(), id)
@@ -410,20 +437,41 @@ func (s *Service) UpdateTool(ctx context.Context, id int64, in ToolInput) (Tool,
 }
 
 func (s *Service) DeleteTool(ctx context.Context, id int64) error {
-	// Soft delete only if no unreturned borrows exist for this tool.
-	var open int
-	if err := s.db.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM borrow_orders WHERE tool_id=? AND status='borrowed'", id).Scan(&open); err != nil {
-		return err
-	}
-	if open > 0 {
-		return NewAppError(CodeConflict, 409, fmt.Sprintf("存在 %d 笔未归还借用，无法删除", open))
-	}
-	_, err := s.db.ExecContext(ctx, "UPDATE tools SET deleted_at=?, updated_at=? WHERE id=? AND deleted_at=''", nowTS(), nowTS(), id)
-	if err == nil {
-		s.audit2(ctx, "delete", "tool", id, "")
-	}
-	return err
+	return s.txRun(ctx, func(tx *sql.Tx) error {
+		var exists int
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM tools WHERE id=? AND deleted_at=''", id).Scan(&exists); err != nil {
+			return err
+		}
+		if exists == 0 {
+			return ErrNotFound
+		}
+		var open, pending int
+		if err := tx.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM borrow_orders WHERE tool_id=? AND status='borrowed'", id).Scan(&open); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM reservations WHERE tool_id=? AND status='pending'", id).Scan(&pending); err != nil {
+			return err
+		}
+		if open > 0 || pending > 0 {
+			return NewAppError(CodeConflict, 409, fmt.Sprintf("存在 %d 笔未归还借用和 %d 笔待取用预约，无法删除", open, pending))
+		}
+		ts := nowTS()
+		result, err := tx.ExecContext(ctx, "UPDATE tools SET deleted_at=?, updated_at=? WHERE id=? AND deleted_at=''", ts, ts, id)
+		if err != nil {
+			return err
+		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if changed == 0 {
+			return ErrNotFound
+		}
+		s.audit(tx, "delete", "tool", id, "")
+		return nil
+	})
 }
 
 // ---------- Borrow / Return (transactional) ----------
@@ -445,7 +493,10 @@ func (s *Service) Borrow(ctx context.Context, in BorrowInput) (BorrowOrder, erro
 	if in.UserID == 0 || in.ToolID == 0 {
 		return BorrowOrder{}, ErrInvalidParam
 	}
-	if in.Quantity < 1 {
+	if in.Quantity < 0 {
+		return BorrowOrder{}, ErrInvalidParam
+	}
+	if in.Quantity == 0 {
 		in.Quantity = 1
 	}
 	if in.BorrowDate == "" {
@@ -454,12 +505,19 @@ func (s *Service) Borrow(ctx context.Context, in BorrowInput) (BorrowOrder, erro
 	if in.ExpectedReturnDate == "" {
 		return BorrowOrder{}, NewAppError(CodeInvalidParam, 400, "预计归还日期不能为空")
 	}
+	borrowDate, err := time.Parse("2006-01-02", in.BorrowDate)
+	if err != nil {
+		return BorrowOrder{}, NewAppError(CodeInvalidParam, 400, "借用日期格式应为 YYYY-MM-DD")
+	}
 	exp, err := time.Parse("2006-01-02", in.ExpectedReturnDate)
 	if err != nil {
 		return BorrowOrder{}, NewAppError(CodeInvalidParam, 400, "预计归还日期格式应为 YYYY-MM-DD")
 	}
 	if exp.Format("2006-01-02") < todayDate() {
 		return BorrowOrder{}, ErrDateTooEarly
+	}
+	if exp.Before(borrowDate) {
+		return BorrowOrder{}, NewAppError(CodeDateTooEarly, 422, "预计归还日期不能早于借用日期")
 	}
 
 	var order BorrowOrder
@@ -566,6 +624,9 @@ func (s *Service) Return(ctx context.Context, id int64, in ReturnInput) (BorrowO
 		if b.Status == "returned" {
 			return ErrDuplicateReturn
 		}
+		if in.ActualReturnDate < b.BorrowDate {
+			return NewAppError(CodeDateTooEarly, 422, "实际归还日期不能早于借用日期")
+		}
 		// overdue days: only count if actual > expected.
 		overdue := 0
 		if in.ActualReturnDate > b.ExpectedReturnDate {
@@ -583,7 +644,7 @@ func (s *Service) Return(ctx context.Context, id int64, in ReturnInput) (BorrowO
 		}
 		if restore > 0 {
 			if _, err := tx.ExecContext(ctx,
-				"UPDATE tools SET available=available+?, updated_at=? WHERE id=?", restore, nowTS(), b.ToolID); err != nil {
+				"UPDATE tools SET available=MIN(total, available+?), updated_at=? WHERE id=?", restore, nowTS(), b.ToolID); err != nil {
 				return err
 			}
 		}
@@ -803,21 +864,19 @@ func (s *Service) ListReservations(ctx context.Context, q ReservationQuery) (Pag
 		where.WriteString(" AND r.tool_id=?")
 		args = append(args, q.ToolID)
 	}
+	if q.Status != "" {
+		where.WriteString(" AND r.status=?")
+		args = append(args, q.Status)
+	}
 	var total int
 	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM reservations r"+where.String(), args...).Scan(&total); err != nil {
 		return PagedResult[Reservation]{}, err
 	}
 
-	listWhere := where.String()
-	listArgs := append([]any{}, args...)
-	if q.Status != "" {
-		listWhere += " AND r.status=?"
-		listArgs = append(listArgs, q.Status)
-	}
 	listSQL := "SELECT r.id, r.user_id, COALESCE(u.name,''), r.tool_id, COALESCE(t.name,''), COALESCE(c.name,''), r.quantity, r.reservation_date, r.expected_pickup_date, r.expected_return_date, r.status, r.borrow_order_id, r.remark, r.created_at, r.updated_at FROM reservations r LEFT JOIN users u ON r.user_id=u.id LEFT JOIN tools t ON r.tool_id=t.id LEFT JOIN categories c ON t.category_id=c.id" +
-		listWhere + " ORDER BY r.id DESC LIMIT ? OFFSET ?"
-	listArgs = append(listArgs, q.PageSize, (q.Page-1)*q.PageSize)
-	rows, err := s.db.QueryContext(ctx, listSQL, listArgs...)
+		where.String() + " ORDER BY r.id DESC LIMIT ? OFFSET ?"
+	args = append(args, q.PageSize, (q.Page-1)*q.PageSize)
+	rows, err := s.db.QueryContext(ctx, listSQL, args...)
 	if err != nil {
 		return PagedResult[Reservation]{}, err
 	}
@@ -852,8 +911,8 @@ type QueryContext interface {
 func (s *Service) getReservationInTx(ctx context.Context, q QueryContext, id int64) (Reservation, error) {
 	var r Reservation
 	err := q.QueryRowContext(ctx,
-		"SELECT r.id, r.user_id, COALESCE(u.name,''), r.tool_id, COALESCE(t.name,''), r.quantity, r.reservation_date, r.expected_pickup_date, r.expected_return_date, r.status, r.borrow_order_id, r.remark, r.created_at, r.updated_at FROM reservations r LEFT JOIN users u ON r.user_id=u.id LEFT JOIN tools t ON r.tool_id=t.id WHERE r.id=?", id).
-		Scan(&r.ID, &r.UserID, &r.UserName, &r.ToolID, &r.ToolName, &r.Quantity, &r.ReservationDate, &r.ExpectedPickupDate, &r.ExpectedReturnDate, &r.Status, &r.BorrowOrderID, &r.Remark, &r.CreatedAt, &r.UpdatedAt)
+		"SELECT r.id, r.user_id, COALESCE(u.name,''), r.tool_id, COALESCE(t.name,''), COALESCE(c.name,''), r.quantity, r.reservation_date, r.expected_pickup_date, r.expected_return_date, r.status, r.borrow_order_id, r.remark, r.created_at, r.updated_at FROM reservations r LEFT JOIN users u ON r.user_id=u.id LEFT JOIN tools t ON r.tool_id=t.id LEFT JOIN categories c ON t.category_id=c.id WHERE r.id=?", id).
+		Scan(&r.ID, &r.UserID, &r.UserName, &r.ToolID, &r.ToolName, &r.CategoryName, &r.Quantity, &r.ReservationDate, &r.ExpectedPickupDate, &r.ExpectedReturnDate, &r.Status, &r.BorrowOrderID, &r.Remark, &r.CreatedAt, &r.UpdatedAt)
 	return r, err
 }
 
@@ -924,6 +983,13 @@ func (s *Service) Pickup(ctx context.Context, id int64, in PickupInput) (Reserva
 		}
 		if enabled != 1 {
 			return ErrUserDisabled
+		}
+		var toolExists int
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM tools WHERE id=? AND deleted_at=''", r.ToolID).Scan(&toolExists); err != nil {
+			return err
+		}
+		if toolExists == 0 {
+			return ErrNotFound
 		}
 		// Reuse borrow rules: at most 5 unreturned borrow orders per user.
 		var openCount int
