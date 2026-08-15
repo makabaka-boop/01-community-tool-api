@@ -487,12 +487,9 @@ func TestCredit_RankingByScore(t *testing.T) {
 	}
 }
 
-// ---------- intentional defects ----------
+// ---------- regression coverage ----------
 
-// TestCreditTransactions_TypeFilterNotAppliedToTotal demonstrates DEFECT (a):
-// the `type` filter narrows the returned rows but the pagination total still
-// counts ALL of the user's transactions, so page.total != len(filtered items).
-func TestCreditTransactions_TypeFilterNotAppliedToTotal(t *testing.T) {
+func TestCreditTransactions_TypeFilterAppliedToTotal(t *testing.T) {
 	s := newTestService(t)
 	ctx := context.Background()
 	cat := mustCreateCategory(t, s, "电动工具")
@@ -520,22 +517,15 @@ func TestCreditTransactions_TypeFilterNotAppliedToTotal(t *testing.T) {
 	if res.Items[0].Type != CreditTxReward {
 		t.Fatalf("filtered item type=%s want reward", res.Items[0].Type)
 	}
-	// DEFECT (a): the total is NOT narrowed by the type filter; it still
-	// reports the full count instead of the filtered count (1).
-	if res.Page.Total != allTotal {
-		t.Fatalf("DEFECT (a) not present: total=%d want %d (unfiltered count)", res.Page.Total, allTotal)
+	if allTotal != 3 {
+		t.Fatalf("all transactions=%d want 3", allTotal)
 	}
-	if res.Page.Total == 1 {
-		t.Fatalf("DEFECT (a) not present: total was correctly narrowed to 1")
+	if res.Page.Total != 1 || res.Page.TotalPage != 1 {
+		t.Fatalf("filtered page=%+v want total/total_page 1/1", res.Page)
 	}
 }
 
-// TestCreditRanking_TiedScoresUnstable demonstrates DEFECT (b): the ranking
-// orders only by score DESC with no tiebreaker, so users sharing a score come
-// back in an undefined (rowid/insertion) order rather than a stable secondary
-// order such as by name. The test pins the current buggy behaviour: tied users
-// are returned in insertion order, NOT in name order.
-func TestCreditRanking_TiedScoresUnstable(t *testing.T) {
+func TestCreditRanking_TiedScoresUseStableNameOrder(t *testing.T) {
 	s := newTestService(t)
 	ctx := context.Background()
 
@@ -568,28 +558,15 @@ func TestCreditRanking_TiedScoresUnstable(t *testing.T) {
 	if len(order) != 3 {
 		t.Fatalf("tied users=%d want 3", len(order))
 	}
-	// DEFECT (b): there is no stable tiebreaker. The current behaviour returns
-	// tied users in insertion (rowid) order [uC, uA, uB], NOT alphabetical
-	// [uA, uB, uC]. If a stable secondary sort (e.g. by name) were added, this
-	// assertion would fail and the test would need updating.
-	wantInsertion := []int64{uC, uA, uB}
-	for i := range wantInsertion {
-		if order[i] != wantInsertion[i] {
-			t.Fatalf("DEFECT (b) not present: tied order=%v want insertion order %v (stable sort would differ)",
-				order, wantInsertion)
+	want := []int64{uA, uB, uC}
+	for i := range want {
+		if order[i] != want[i] {
+			t.Fatalf("tied order=%v want name order %v", order, want)
 		}
-	}
-	// Explicitly assert the result is NOT name-ordered, to document the defect.
-	nameOrdered := order[0] == uA && order[1] == uB && order[2] == uC
-	if nameOrdered {
-		t.Fatalf("DEFECT (b) not present: tied users came back name-ordered (a stable tiebreaker exists)")
 	}
 }
 
-// TestAdjustCredit_AuditOmitsReason demonstrates DEFECT (c): the audit log
-// entry for a manual credit adjustment records the delta but does NOT record
-// the adjustment reason supplied by the caller.
-func TestAdjustCredit_AuditOmitsReason(t *testing.T) {
+func TestAdjustCredit_AuditIncludesReason(t *testing.T) {
 	s := newTestService(t)
 	ctx := context.Background()
 	uid := mustCreateUser(t, s, "审计调整用户", true)
@@ -599,12 +576,10 @@ func TestAdjustCredit_AuditOmitsReason(t *testing.T) {
 		t.Fatalf("adjust: %v", err)
 	}
 	detail := lastAuditDetail(t, s, "credit", uid)
-	// The delta should be recorded...
 	if !strings.Contains(detail, "delta=+10") {
 		t.Fatalf("audit detail %q missing delta", detail)
 	}
-	// DEFECT (c): the reason must NOT be present in the audit detail.
-	if strings.Contains(detail, reason) {
-		t.Fatalf("DEFECT (c) not present: audit detail %q unexpectedly contains the reason", detail)
+	if !strings.Contains(detail, reason) {
+		t.Fatalf("audit detail %q missing reason", detail)
 	}
 }

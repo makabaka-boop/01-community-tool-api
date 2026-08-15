@@ -148,15 +148,7 @@ DB_PATH=/tmp/community.db go run .
 - 借出准入分：**≥ 60** 方可借出，低于则返回错误码 1010
 - 用户详情（`GET /users/{id}`）返回当前 `score` 与 `credit_level`
 
-#### 已知缺陷（迭代三预置，未修复）
-
-| 编号 | 缺陷 | 说明 |
-| ---- | ---- | ---- |
-| (a) | 积分流水类型筛选未作用于分页总数 | `GET /credit/transactions?type=` 时，返回的 `items` 已按类型过滤，但 `page.total` 仍统计该用户全部流水 |
-| (b) | 信用排行同分用户排序不稳定 | `GET /credit/ranking` 仅按 `score DESC` 排序，同分用户无次级排序键，顺序不确定 |
-| (c) | 人工调整审计日志遗漏调整原因 | `POST /credit/adjust` 的审计日志只记录 `delta`，不记录调用方提交的 `reason` |
-
-对应缺陷用例见 `internal/credit_test.go`：`TestCreditTransactions_TypeFilterNotAppliedToTotal`、`TestCreditRanking_TiedScoresUnstable`、`TestAdjustCredit_AuditOmitsReason`。
+积分流水的分页总数会应用全部筛选条件；信用排行按积分降序、用户名升序和用户 ID 升序稳定排序；人工调整积分的审计日志同时记录调整值和原因。
 
 ## curl 示例
 
