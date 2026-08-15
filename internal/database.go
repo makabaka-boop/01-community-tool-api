@@ -62,6 +62,25 @@ CREATE INDEX IF NOT EXISTS idx_borrows_tool ON borrow_orders(tool_id);
 CREATE INDEX IF NOT EXISTS idx_borrows_status ON borrow_orders(status);
 CREATE INDEX IF NOT EXISTS idx_borrows_expected ON borrow_orders(expected_return_date);
 
+CREATE TABLE IF NOT EXISTS reservations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    tool_id INTEGER NOT NULL,
+    quantity INTEGER NOT NULL,
+    reservation_date TEXT NOT NULL,
+    expected_pickup_date TEXT NOT NULL,
+    expected_return_date TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    borrow_order_id INTEGER NOT NULL DEFAULT 0,
+    remark TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reservations_user ON reservations(user_id);
+CREATE INDEX IF NOT EXISTS idx_reservations_tool ON reservations(tool_id);
+CREATE INDEX IF NOT EXISTS idx_reservations_status ON reservations(status);
+CREATE INDEX IF NOT EXISTS idx_reservations_pickup ON reservations(expected_pickup_date);
+
 CREATE TABLE IF NOT EXISTS operation_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     operation_type TEXT NOT NULL,

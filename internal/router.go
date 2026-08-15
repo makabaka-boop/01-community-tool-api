@@ -39,6 +39,14 @@ func NewRouter(h *Handler) http.Handler {
 	mux.HandleFunc("GET "+api+"/borrows/{id}", h.GetBorrow)
 	mux.HandleFunc("POST "+api+"/borrows/{id}/return", h.Return)
 
+	// Reservations (registered without a method prefix so that disallowed
+	// methods are answered with the unified 1009 envelope rather than the
+	// stdlib's plain 405 body).
+	mux.HandleFunc(api+"/reservations", h.ReservationsCollection)
+	mux.HandleFunc(api+"/reservations/{id}", methodGuard(http.MethodGet, h.GetReservation))
+	mux.HandleFunc(api+"/reservations/{id}/cancel", methodGuard(http.MethodPost, h.CancelReservation))
+	mux.HandleFunc(api+"/reservations/{id}/pickup", methodGuard(http.MethodPost, h.Pickup))
+
 	// Stats
 	mux.HandleFunc("GET "+api+"/stats/today-due", h.StatsTodayDue)
 	mux.HandleFunc("GET "+api+"/stats/overdue", h.StatsOverdue)

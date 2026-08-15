@@ -1,6 +1,9 @@
 package internal
 
 import (
+	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -357,6 +360,119 @@ func (h *Handler) Return(w http.ResponseWriter, r *http.Request) {
 	WriteOK(w, b)
 }
 
+// ---------- Reservations ----------
+
+// ReservationsCollection routes POST -> create and GET -> list. Any other
+// method is rejected with the unified method-not-allowed envelope.
+func (h *Handler) ReservationsCollection(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodPost:
+		h.CreateReservation(w, r)
+	case http.MethodGet:
+		h.ListReservations(w, r)
+	default:
+		WriteJSON(w, http.StatusMethodNotAllowed, Envelope{Code: CodeMethodNotAllowed, Message: "方法不允许"})
+	}
+}
+
+// readJSONOptional decodes a JSON body into v when a non-empty body is present.
+// An absent or empty body leaves v at its zero value, so endpoints with an
+// optional body (e.g. pickup confirmation) need not require one.
+func readJSONOptional(r *http.Request, v any) error {
+	if r.Body == nil || r.ContentLength == 0 {
+		return nil
+	}
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return ErrInvalidParam
+	}
+	return nil
+}
+
+func (h *Handler) ListReservations(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	uid, _ := strconv.ParseInt(q.Get("user_id"), 10, 64)
+	tid, _ := strconv.ParseInt(q.Get("tool_id"), 10, 64)
+	status := q.Get("status")
+	if status != "pending" && status != "cancelled" && status != "fulfilled" {
+		status = ""
+	}
+	res, err := h.svc.ListReservations(r.Context(), ReservationQuery{
+		Status: status, UserID: uid, ToolID: tid,
+		Page: atoiDef(q.Get("page"), 1), PageSize: atoiDef(q.Get("page_size"), 10),
+	})
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	WriteOK(w, res)
+}
+
+func (h *Handler) CreateReservation(w http.ResponseWriter, r *http.Request) {
+	var in ReservationInput
+	if err := ReadJSON(r, &in); err != nil {
+		WriteError(w, err)
+		return
+	}
+	res, err := h.svc.CreateReservation(r.Context(), in)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	WriteCreated(w, res)
+}
+
+func (h *Handler) GetReservation(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	res, err := h.svc.GetReservation(r.Context(), id)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	WriteOK(w, res)
+}
+
+func (h *Handler) CancelReservation(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	res, err := h.svc.CancelReservation(r.Context(), id)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	WriteOK(w, res)
+}
+
+func (h *Handler) Pickup(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	var in PickupInput
+	if err := readJSONOptional(r, &in); err != nil {
+		WriteError(w, err)
+		return
+	}
+	res, err := h.svc.Pickup(r.Context(), id, in)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	WriteOK(w, res)
+}
+
 // ---------- Stats ----------
 
 func (h *Handler) StatsTodayDue(w http.ResponseWriter, r *http.Request) {
@@ -403,7 +519,7 @@ func (h *Handler) ListLogs(w http.ResponseWriter, r *http.Request) {
 func methodGuard(method string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != method {
-			WriteJSON(w, http.StatusMethodNotAllowed, Envelope{Code: 1009, Message: "方法不允许"})
+			WriteJSON(w, http.StatusMethodNotAllowed, Envelope{Code: CodeMethodNotAllowed, Message: "方法不允许"})
 			return
 		}
 		next(w, r)

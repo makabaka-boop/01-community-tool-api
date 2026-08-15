@@ -57,6 +57,8 @@ DB_PATH=/tmp/community.db go run .
 | 1007 | 422 | 该借用单已归还（重复归还） |
 | 1008 | 409 | 资源冲突（名称重复/存在未归还借用） |
 | 1009 | 405 | 方法不允许 |
+| 1010 | 409 | 预约状态不允许当前操作 |
+| 1011 | 422 | 待取用预约已达上限(5) |
 | 5000 | 500 | 服务器内部错误 |
 
 ## 数据模型
@@ -65,6 +67,7 @@ DB_PATH=/tmp/community.db go run .
 - **categories** 分类：id, name(唯一), description, 软删除
 - **tools** 工具：id, name, category_id, total, available, description, 软删除
 - **borrow_orders** 借用单：id, user_id, tool_id, quantity, borrow_date, expected_return_date, actual_return_date, status(borrowed/returned), condition(good/damaged/lost), remark, overdue_days
+- **reservations** 预约单：id, user_id, tool_id, quantity, reservation_date, expected_pickup_date, expected_return_date, status(pending/cancelled/fulfilled), borrow_order_id, remark, created_at, updated_at
 - **operation_logs** 操作记录（审计）：id, operation_type, entity_type, entity_id, operator, detail, created_at
 
 ## 接口一览（前缀 `/api/v1`）
@@ -81,6 +84,10 @@ DB_PATH=/tmp/community.db go run .
 | GET/POST | `/borrows` | 借用单列表/借出 |
 | GET | `/borrows/{id}` | 借用单详情 |
 | POST | `/borrows/{id}/return` | 归还 |
+| GET/POST | `/reservations` | 预约列表/创建预约 |
+| GET | `/reservations/{id}` | 预约详情 |
+| POST | `/reservations/{id}/cancel` | 取消预约 |
+| POST | `/reservations/{id}/pickup` | 确认取用（生成借用单） |
 | GET | `/stats/today-due` | 今日待还 |
 | GET | `/stats/overdue` | 逾期清单 |
 | GET | `/stats/popular-tools` | 热门工具排行（`limit` 默认 10） |
@@ -112,6 +119,40 @@ DB_PATH=/tmp/community.db go run .
 - `good` 归还恢复全部库存；`lost` 不恢复库存
 - 已归还的单据再次归还返回 1007
 
+### 预约列表检索参数
+
+`GET /api/v1/reservations?status=pending&user_id=1&tool_id=2&page=1&page_size=10`
+
+- `status`：`pending`/`cancelled`/`fulfilled`，留空则不按状态筛选
+- `user_id`：按用户筛选
+- `tool_id`：按工具筛选
+- `page`、`page_size`（默认 1 / 10，上限 100）
+- 列表项包含 `category_name`（关联分类）
+- 预约详情应返回关联的用户、工具和工具分类名称
+
+### 预约规则
+
+预约用于在取用前预先锁定库存，创建时立即扣减 `available`，与借出共享库存池。
+
+创建预约 `POST /api/v1/reservations`：
+
+1. 用户存在且 `enabled=1`，否则返回 1003
+2. 同一用户 `status=pending` 的预约数 < 5，否则返回 1011
+3. 工具 `available >= quantity`，否则返回 1004
+4. `expected_pickup_date >= 当天`，`expected_return_date >= expected_pickup_date`，否则返回 1005
+
+取消预约 `POST /api/v1/reservations/{id}/cancel`：
+
+- `pending` 预约：恢复库存（`available += quantity`），状态置为 `cancelled`
+- 非 `pending` 预约不可取消，返回 1010
+
+确认取用 `POST /api/v1/reservations/{id}/pickup`：
+
+- 仅 `pending` 预约可确认取用，否则返回 1010
+- 复用借出校验：用户仍需 `enabled=1`、未归还借用单数 < 5
+- 生成一笔 `borrowed` 借用单并回填 `borrow_order_id`，状态置为 `fulfilled`
+- 库存已在创建预约时扣减，**取用时不再二次扣减**
+
 ## curl 示例
 
 ```bash
@@ -140,6 +181,25 @@ curl -s -X POST http://localhost:8101/api/v1/borrows \
 curl -s -X POST http://localhost:8101/api/v1/borrows/1/return \
   -H 'Content-Type: application/json' \
   -d '{"condition":"good","actual_return_date":"2026-08-19"}' | jq
+
+# 创建预约（创建即扣库存，每用户最多 5 笔 pending）
+curl -s -X POST http://localhost:8101/api/v1/reservations \
+  -H 'Content-Type: application/json' \
+  -d '{"user_id":1,"tool_id":1,"quantity":1,"expected_pickup_date":"2026-08-16","expected_return_date":"2026-08-20","remark":"装修预约"}' | jq
+
+# 预约列表：状态+用户+分页
+curl -s 'http://localhost:8101/api/v1/reservations?status=pending&user_id=1&page=1&page_size=10' | jq
+
+# 预约详情
+curl -s http://localhost:8101/api/v1/reservations/1 | jq
+
+# 取消预约（仅 pending 状态可取消并恢复库存）
+curl -s -X POST http://localhost:8101/api/v1/reservations/1/cancel | jq
+
+# 确认取用（生成借用单，不二次扣库存）
+curl -s -X POST http://localhost:8101/api/v1/reservations/1/pickup \
+  -H 'Content-Type: application/json' \
+  -d '{"remark":"确认取用"}' | jq
 
 # 统计
 curl -s http://localhost:8101/api/v1/stats/today-due | jq

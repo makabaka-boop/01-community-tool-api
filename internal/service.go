@@ -428,6 +428,10 @@ func (s *Service) DeleteTool(ctx context.Context, id int64) error {
 
 // ---------- Borrow / Return (transactional) ----------
 
+// maxUnreturnedBorrows caps how many unreturned (status=borrowed) borrow
+// orders a single user may hold at once.
+const maxUnreturnedBorrows = 5
+
 type BorrowInput struct {
 	UserID             int64  `json:"user_id"`
 	ToolID             int64  `json:"tool_id"`
@@ -493,7 +497,7 @@ func (s *Service) Borrow(ctx context.Context, in BorrowInput) (BorrowOrder, erro
 			"SELECT COUNT(*) FROM borrow_orders WHERE user_id=? AND status='borrowed'", in.UserID).Scan(&openCount); err != nil {
 			return err
 		}
-		if openCount >= 5 {
+		if openCount >= maxUnreturnedBorrows {
 			return ErrTooManyBorrow
 		}
 		// 4. decrement stock.
@@ -661,6 +665,301 @@ func (s *Service) GetBorrow(ctx context.Context, id int64) (BorrowOrder, error) 
 		return b, ErrNotFound
 	}
 	return b, err
+}
+
+// ---------- Reservations (transactional) ----------
+
+// maxPendingReservations caps how many pending (not yet cancelled or
+// fulfilled) reservations a single user may hold at once.
+const maxPendingReservations = 5
+
+// ReservationInput is the body for creating a reservation.
+type ReservationInput struct {
+	UserID             int64  `json:"user_id"`
+	ToolID             int64  `json:"tool_id"`
+	Quantity           int    `json:"quantity"`
+	ReservationDate    string `json:"reservation_date"`
+	ExpectedPickupDate string `json:"expected_pickup_date"`
+	ExpectedReturnDate string `json:"expected_return_date"`
+	Remark             string `json:"remark"`
+}
+
+func (s *Service) CreateReservation(ctx context.Context, in ReservationInput) (Reservation, error) {
+	if in.UserID == 0 || in.ToolID == 0 {
+		return Reservation{}, ErrInvalidParam
+	}
+	if in.Quantity < 0 {
+		return Reservation{}, ErrInvalidParam
+	}
+	if in.Quantity == 0 {
+		in.Quantity = 1
+	}
+	if in.ReservationDate == "" {
+		in.ReservationDate = todayDate()
+	}
+	if _, err := time.Parse("2006-01-02", in.ReservationDate); err != nil {
+		return Reservation{}, NewAppError(CodeInvalidParam, 400, "预约日期格式应为 YYYY-MM-DD")
+	}
+	if in.ExpectedPickupDate == "" {
+		in.ExpectedPickupDate = todayDate()
+	}
+	if _, err := time.Parse("2006-01-02", in.ExpectedPickupDate); err != nil {
+		return Reservation{}, NewAppError(CodeInvalidParam, 400, "预计取用日期格式应为 YYYY-MM-DD")
+	}
+	if in.ExpectedPickupDate < todayDate() {
+		return Reservation{}, NewAppError(CodeDateTooEarly, 422, "预计取用日期不能早于当天")
+	}
+	if in.ExpectedReturnDate == "" {
+		return Reservation{}, NewAppError(CodeInvalidParam, 400, "预计归还日期不能为空")
+	}
+	if _, err := time.Parse("2006-01-02", in.ExpectedReturnDate); err != nil {
+		return Reservation{}, NewAppError(CodeInvalidParam, 400, "预计归还日期格式应为 YYYY-MM-DD")
+	}
+	if in.ExpectedReturnDate < in.ExpectedPickupDate {
+		return Reservation{}, NewAppError(CodeDateTooEarly, 422, "预计归还日期不能早于预计取用日期")
+	}
+
+	var res Reservation
+	err := s.txRun(ctx, func(tx *sql.Tx) error {
+		// 1. validate user exists and is enabled.
+		var enabled int
+		err := tx.QueryRowContext(ctx,
+			"SELECT enabled FROM users WHERE id=? AND deleted_at=''", in.UserID).Scan(&enabled)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if enabled != 1 {
+			return ErrUserDisabled
+		}
+		// 2. pending reservation count per user must stay under the cap.
+		var pending int
+		if err := tx.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM reservations WHERE user_id=? AND status='pending'", in.UserID).Scan(&pending); err != nil {
+			return err
+		}
+		if pending >= maxPendingReservations {
+			return ErrTooManyReserve
+		}
+		// 3. validate tool exists and has enough stock.
+		var available int
+		var toolName string
+		err = tx.QueryRowContext(ctx,
+			"SELECT available, name FROM tools WHERE id=? AND deleted_at=''", in.ToolID).Scan(&available, &toolName)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if available < in.Quantity {
+			return ErrNoStock
+		}
+		// 4. reserve inventory: decrement available now.
+		if _, err := tx.ExecContext(ctx,
+			"UPDATE tools SET available=available-?, updated_at=? WHERE id=? AND deleted_at=''", in.Quantity, nowTS(), in.ToolID); err != nil {
+			return err
+		}
+		// 5. insert the reservation.
+		ts := nowTS()
+		r, err := tx.ExecContext(ctx,
+			"INSERT INTO reservations(user_id, tool_id, quantity, reservation_date, expected_pickup_date, expected_return_date, status, borrow_order_id, remark, created_at, updated_at) VALUES(?,?,?,?,?,?,'pending',0,?,?,?)",
+			in.UserID, in.ToolID, in.Quantity, in.ReservationDate, in.ExpectedPickupDate, in.ExpectedReturnDate, in.Remark, ts, ts)
+		if err != nil {
+			return err
+		}
+		id, _ := r.LastInsertId()
+		var userName string
+		_ = tx.QueryRowContext(ctx, "SELECT name FROM users WHERE id=?", in.UserID).Scan(&userName)
+		res = Reservation{
+			ID: id, UserID: in.UserID, UserName: userName, ToolID: in.ToolID, ToolName: toolName,
+			Quantity: in.Quantity, ReservationDate: in.ReservationDate,
+			ExpectedPickupDate: in.ExpectedPickupDate, ExpectedReturnDate: in.ExpectedReturnDate,
+			Status: "pending", Remark: in.Remark, CreatedAt: ts, UpdatedAt: ts,
+		}
+		s.audit(tx, "create", "reservation", id, fmt.Sprintf("user=%d tool=%d qty=%d", in.UserID, in.ToolID, in.Quantity))
+		return nil
+	})
+	if err != nil {
+		return Reservation{}, err
+	}
+	return res, nil
+}
+
+func (s *Service) ListReservations(ctx context.Context, q ReservationQuery) (PagedResult[Reservation], error) {
+	q.Page = clampPage(q.Page)
+	q.PageSize = clampPageSize(q.PageSize)
+
+	var where strings.Builder
+	args := []any{}
+	where.WriteString(" WHERE 1=1")
+	if q.UserID != 0 {
+		where.WriteString(" AND r.user_id=?")
+		args = append(args, q.UserID)
+	}
+	if q.ToolID != 0 {
+		where.WriteString(" AND r.tool_id=?")
+		args = append(args, q.ToolID)
+	}
+	var total int
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM reservations r"+where.String(), args...).Scan(&total); err != nil {
+		return PagedResult[Reservation]{}, err
+	}
+
+	listWhere := where.String()
+	listArgs := append([]any{}, args...)
+	if q.Status != "" {
+		listWhere += " AND r.status=?"
+		listArgs = append(listArgs, q.Status)
+	}
+	listSQL := "SELECT r.id, r.user_id, COALESCE(u.name,''), r.tool_id, COALESCE(t.name,''), COALESCE(c.name,''), r.quantity, r.reservation_date, r.expected_pickup_date, r.expected_return_date, r.status, r.borrow_order_id, r.remark, r.created_at, r.updated_at FROM reservations r LEFT JOIN users u ON r.user_id=u.id LEFT JOIN tools t ON r.tool_id=t.id LEFT JOIN categories c ON t.category_id=c.id" +
+		listWhere + " ORDER BY r.id DESC LIMIT ? OFFSET ?"
+	listArgs = append(listArgs, q.PageSize, (q.Page-1)*q.PageSize)
+	rows, err := s.db.QueryContext(ctx, listSQL, listArgs...)
+	if err != nil {
+		return PagedResult[Reservation]{}, err
+	}
+	defer rows.Close()
+	items := []Reservation{}
+	for rows.Next() {
+		var r Reservation
+		if err := rows.Scan(&r.ID, &r.UserID, &r.UserName, &r.ToolID, &r.ToolName, &r.CategoryName, &r.Quantity, &r.ReservationDate, &r.ExpectedPickupDate, &r.ExpectedReturnDate, &r.Status, &r.BorrowOrderID, &r.Remark, &r.CreatedAt, &r.UpdatedAt); err != nil {
+			return PagedResult[Reservation]{}, err
+		}
+		items = append(items, r)
+	}
+	return PagedResult[Reservation]{Items: items, Page: Pagination{Page: q.Page, PageSize: q.PageSize, Total: total, TotalPage: totalPage(total, q.PageSize)}}, rows.Err()
+}
+
+func (s *Service) GetReservation(ctx context.Context, id int64) (Reservation, error) {
+	r, err := s.getReservationInTx(ctx, s.db, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return r, ErrNotFound
+	}
+	return r, err
+}
+
+// QueryContext abstracts the read operations shared by *sql.DB and *sql.Tx so
+// that helpers like getReservationInTx can run both inside and outside a
+// transaction without duplicating their query.
+type QueryContext interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// getReservationInTx loads a single reservation with its user and tool names.
+func (s *Service) getReservationInTx(ctx context.Context, q QueryContext, id int64) (Reservation, error) {
+	var r Reservation
+	err := q.QueryRowContext(ctx,
+		"SELECT r.id, r.user_id, COALESCE(u.name,''), r.tool_id, COALESCE(t.name,''), r.quantity, r.reservation_date, r.expected_pickup_date, r.expected_return_date, r.status, r.borrow_order_id, r.remark, r.created_at, r.updated_at FROM reservations r LEFT JOIN users u ON r.user_id=u.id LEFT JOIN tools t ON r.tool_id=t.id WHERE r.id=?", id).
+		Scan(&r.ID, &r.UserID, &r.UserName, &r.ToolID, &r.ToolName, &r.Quantity, &r.ReservationDate, &r.ExpectedPickupDate, &r.ExpectedReturnDate, &r.Status, &r.BorrowOrderID, &r.Remark, &r.CreatedAt, &r.UpdatedAt)
+	return r, err
+}
+
+func (s *Service) CancelReservation(ctx context.Context, id int64) (Reservation, error) {
+	var out Reservation
+	err := s.txRun(ctx, func(tx *sql.Tx) error {
+		r, err := s.getReservationInTx(ctx, tx, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		switch r.Status {
+		case "fulfilled":
+			// A picked-up reservation cannot be cancelled.
+			return ErrReservationState
+		case "cancelled":
+			out = r
+			return nil
+		}
+		// pending -> restore inventory and mark cancelled.
+		if _, err := tx.ExecContext(ctx,
+			"UPDATE tools SET available=available+?, updated_at=? WHERE id=?", r.Quantity, nowTS(), r.ToolID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			"UPDATE reservations SET status='cancelled', updated_at=? WHERE id=?", nowTS(), id); err != nil {
+			return err
+		}
+		s.audit(tx, "cancel", "reservation", id, fmt.Sprintf("restored qty=%d tool=%d", r.Quantity, r.ToolID))
+		out, err = s.getReservationInTx(ctx, tx, id)
+		return err
+	})
+	if err != nil {
+		return Reservation{}, err
+	}
+	return out, nil
+}
+
+// PickupInput is an optional body for confirming pickup.
+type PickupInput struct {
+	Remark string `json:"remark"`
+}
+
+func (s *Service) Pickup(ctx context.Context, id int64, in PickupInput) (Reservation, error) {
+	var out Reservation
+	err := s.txRun(ctx, func(tx *sql.Tx) error {
+		r, err := s.getReservationInTx(ctx, tx, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if r.Status != "pending" {
+			return ErrReservationState
+		}
+		// Reuse borrow rules: user must still be enabled.
+		var enabled int
+		err = tx.QueryRowContext(ctx,
+			"SELECT enabled FROM users WHERE id=? AND deleted_at=''", r.UserID).Scan(&enabled)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if enabled != 1 {
+			return ErrUserDisabled
+		}
+		// Reuse borrow rules: at most 5 unreturned borrow orders per user.
+		var openCount int
+		if err := tx.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM borrow_orders WHERE user_id=? AND status='borrowed'", r.UserID).Scan(&openCount); err != nil {
+			return err
+		}
+		if openCount >= maxUnreturnedBorrows {
+			return ErrTooManyBorrow
+		}
+		// Generate the borrow order. The reservation already occupied stock,
+		// so the available count is NOT decremented again here.
+		remark := in.Remark
+		if strings.TrimSpace(remark) == "" {
+			remark = r.Remark
+		}
+		ts := nowTS()
+		bres, err := tx.ExecContext(ctx,
+			"INSERT INTO borrow_orders(user_id, tool_id, quantity, borrow_date, expected_return_date, actual_return_date, status, condition, remark, overdue_days, created_at, updated_at) VALUES(?,?,?,?,?,'','borrowed','',?,0,?,?)",
+			r.UserID, r.ToolID, r.Quantity, todayDate(), r.ExpectedReturnDate, remark, ts, ts)
+		if err != nil {
+			return err
+		}
+		bid, _ := bres.LastInsertId()
+		if _, err := tx.ExecContext(ctx,
+			"UPDATE reservations SET status='fulfilled', borrow_order_id=?, updated_at=? WHERE id=?", bid, ts, id); err != nil {
+			return err
+		}
+		s.audit(tx, "pickup", "reservation", id, fmt.Sprintf("borrow_order=%d user=%d tool=%d", bid, r.UserID, r.ToolID))
+		out, err = s.getReservationInTx(ctx, tx, id)
+		return err
+	})
+	if err != nil {
+		return Reservation{}, err
+	}
+	return out, nil
 }
 
 // ---------- Stats ----------

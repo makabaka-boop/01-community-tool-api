@@ -53,6 +53,327 @@ func todayPlus(days int) string {
 
 var _ = todayPlus // used in tests
 
+func mustCreateReservation(t *testing.T, s *Service, uid, tid int64, qty int) int64 {
+	t.Helper()
+	r, err := s.CreateReservation(context.Background(), ReservationInput{
+		UserID:             uid,
+		ToolID:             tid,
+		Quantity:           qty,
+		ExpectedPickupDate: todayPlus(1),
+		ExpectedReturnDate: todayPlus(5),
+	})
+	if err != nil {
+		t.Fatalf("create reservation: %v", err)
+	}
+	return r.ID
+}
+
+func TestReservation_CreateDecrementsStock(t *testing.T) {
+	s := newTestService(t)
+	ctx := context.Background()
+	cat := mustCreateCategory(t, s, "电动工具")
+	uid := mustCreateUser(t, s, "预约甲", true)
+	tid := mustCreateTool(t, s, "电钻", cat, 5)
+
+	r, err := s.CreateReservation(ctx, ReservationInput{
+		UserID: uid, ToolID: tid, Quantity: 2,
+		ExpectedPickupDate: todayPlus(1), ExpectedReturnDate: todayPlus(5),
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if r.Status != "pending" {
+		t.Fatalf("status=%s want pending", r.Status)
+	}
+	tl, _ := s.GetTool(ctx, tid)
+	if tl.Available != 3 {
+		t.Fatalf("available=%d want 3", tl.Available)
+	}
+}
+
+func TestReservation_CancelRestoresAndRepeatNoDoubleRestore(t *testing.T) {
+	s := newTestService(t)
+	ctx := context.Background()
+	cat := mustCreateCategory(t, s, "电动工具")
+	uid := mustCreateUser(t, s, "预约乙", true)
+	tid := mustCreateTool(t, s, "电钻", cat, 5)
+
+	rid := mustCreateReservation(t, s, uid, tid, 2) // 5 -> 3
+	if _, err := s.CancelReservation(ctx, rid); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	tl, _ := s.GetTool(ctx, tid)
+	if tl.Available != 5 {
+		t.Fatalf("after cancel available=%d want 5", tl.Available)
+	}
+	_, _ = s.CancelReservation(ctx, rid)
+	tl, _ = s.GetTool(ctx, tid)
+	if tl.Available != 5 {
+		t.Fatalf("after repeat cancel available=%d want 5 (no double restore)", tl.Available)
+	}
+}
+
+func TestReservation_PickupCreatesBorrowNoDoubleDecrement(t *testing.T) {
+	s := newTestService(t)
+	ctx := context.Background()
+	cat := mustCreateCategory(t, s, "电动工具")
+	uid := mustCreateUser(t, s, "预约丙", true)
+	tid := mustCreateTool(t, s, "电钻", cat, 5)
+
+	rid := mustCreateReservation(t, s, uid, tid, 2) // 5 -> 3
+	r, err := s.Pickup(ctx, rid, PickupInput{Remark: "确认取用"})
+	if err != nil {
+		t.Fatalf("pickup: %v", err)
+	}
+	if r.Status != "fulfilled" {
+		t.Fatalf("status=%s want fulfilled", r.Status)
+	}
+	if r.BorrowOrderID == 0 {
+		t.Fatal("borrow_order_id not set")
+	}
+	// Stock was already reserved at creation; pickup must not decrement again.
+	tl, _ := s.GetTool(ctx, tid)
+	if tl.Available != 3 {
+		t.Fatalf("after pickup available=%d want 3 (no second decrement)", tl.Available)
+	}
+	b, err := s.GetBorrow(ctx, r.BorrowOrderID)
+	if err != nil {
+		t.Fatalf("get borrow: %v", err)
+	}
+	if b.Quantity != 2 || b.Status != "borrowed" {
+		t.Fatalf("borrow qty=%d status=%s want 2/borrowed", b.Quantity, b.Status)
+	}
+}
+
+func TestReservation_DisabledUser(t *testing.T) {
+	s := newTestService(t)
+	ctx := context.Background()
+	cat := mustCreateCategory(t, s, "电动工具")
+	uid := mustCreateUser(t, s, "预约丁", false)
+	tid := mustCreateTool(t, s, "电钻", cat, 5)
+
+	_, err := s.CreateReservation(ctx, ReservationInput{
+		UserID: uid, ToolID: tid,
+		ExpectedPickupDate: todayPlus(1), ExpectedReturnDate: todayPlus(5),
+	})
+	if err != ErrUserDisabled {
+		t.Fatalf("err=%v want ErrUserDisabled", err)
+	}
+}
+
+func TestReservation_InsufficientStock(t *testing.T) {
+	s := newTestService(t)
+	ctx := context.Background()
+	cat := mustCreateCategory(t, s, "电动工具")
+	uid := mustCreateUser(t, s, "预约戊", true)
+	tid := mustCreateTool(t, s, "电钻", cat, 1)
+
+	_, err := s.CreateReservation(ctx, ReservationInput{
+		UserID: uid, ToolID: tid, Quantity: 5,
+		ExpectedPickupDate: todayPlus(1), ExpectedReturnDate: todayPlus(5),
+	})
+	if err != ErrNoStock {
+		t.Fatalf("err=%v want ErrNoStock", err)
+	}
+}
+
+func TestReservation_NegativeQuantity(t *testing.T) {
+	s := newTestService(t)
+	ctx := context.Background()
+	cat := mustCreateCategory(t, s, "电动工具")
+	uid := mustCreateUser(t, s, "预约数量", true)
+	tid := mustCreateTool(t, s, "电钻", cat, 5)
+
+	_, err := s.CreateReservation(ctx, ReservationInput{
+		UserID: uid, ToolID: tid, Quantity: -1,
+		ExpectedPickupDate: todayPlus(1), ExpectedReturnDate: todayPlus(5),
+	})
+	if err != ErrInvalidParam {
+		t.Fatalf("err=%v want ErrInvalidParam", err)
+	}
+}
+
+func TestReservation_MaxFivePending(t *testing.T) {
+	s := newTestService(t)
+	ctx := context.Background()
+	cat := mustCreateCategory(t, s, "电动工具")
+	uid := mustCreateUser(t, s, "预约己", true)
+	// Six distinct tools so stock never blocks the pending-count check.
+	for i := 0; i < 6; i++ {
+		tid := mustCreateTool(t, s, "电钻", cat, 2)
+		_, err := s.CreateReservation(ctx, ReservationInput{
+			UserID: uid, ToolID: tid,
+			ExpectedPickupDate: todayPlus(1), ExpectedReturnDate: todayPlus(5),
+		})
+		if i < 5 && err != nil {
+			t.Fatalf("create %d: %v", i, err)
+		}
+		if i == 5 && err != ErrTooManyReserve {
+			t.Fatalf("create 6 err=%v want ErrTooManyReserve", err)
+		}
+	}
+}
+
+func TestReservation_InvalidStateTransitions(t *testing.T) {
+	s := newTestService(t)
+	ctx := context.Background()
+	cat := mustCreateCategory(t, s, "电动工具")
+	uid := mustCreateUser(t, s, "预约庚", true)
+	tid := mustCreateTool(t, s, "电钻", cat, 5)
+
+	// A fulfilled reservation cannot be cancelled or picked up again.
+	rid := mustCreateReservation(t, s, uid, tid, 1)
+	if _, err := s.Pickup(ctx, rid, PickupInput{}); err != nil {
+		t.Fatalf("pickup: %v", err)
+	}
+	if _, err := s.CancelReservation(ctx, rid); err != ErrReservationState {
+		t.Fatalf("cancel fulfilled err=%v want ErrReservationState", err)
+	}
+	if _, err := s.Pickup(ctx, rid, PickupInput{}); err != ErrReservationState {
+		t.Fatalf("pickup fulfilled err=%v want ErrReservationState", err)
+	}
+
+	// A cancelled reservation cannot be picked up.
+	rid2 := mustCreateReservation(t, s, uid, tid, 1)
+	if _, err := s.CancelReservation(ctx, rid2); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	if _, err := s.Pickup(ctx, rid2, PickupInput{}); err != ErrReservationState {
+		t.Fatalf("pickup cancelled err=%v want ErrReservationState", err)
+	}
+}
+
+func TestReservation_ListFiltersAndPaging(t *testing.T) {
+	s := newTestService(t)
+	ctx := context.Background()
+	cat := mustCreateCategory(t, s, "电动工具")
+	uid := mustCreateUser(t, s, "预约辛", true)
+	tid := mustCreateTool(t, s, "电钻", cat, 10)
+
+	// 3 pending, 1 cancelled.
+	r1 := mustCreateReservation(t, s, uid, tid, 1)
+	mustCreateReservation(t, s, uid, tid, 1)
+	mustCreateReservation(t, s, uid, tid, 1)
+	mustCreateReservation(t, s, uid, tid, 1)
+	if _, err := s.CancelReservation(ctx, r1); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+
+	// No status filter: total reflects all 4 reservations.
+	res, err := s.ListReservations(ctx, ReservationQuery{UserID: uid, Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(res.Items) != 4 {
+		t.Fatalf("list all items=%d want 4", len(res.Items))
+	}
+	if res.Page.Total != 4 {
+		t.Fatalf("list all total=%d want 4", res.Page.Total)
+	}
+	// The list view joins categories, so category_name is populated.
+	if res.Items[0].CategoryName == "" {
+		t.Fatalf("list item missing category_name")
+	}
+
+	// Status filtering applies to returned items.
+	pending, err := s.ListReservations(ctx, ReservationQuery{UserID: uid, Status: "pending", Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatalf("list pending: %v", err)
+	}
+	if len(pending.Items) != 3 {
+		t.Fatalf("list pending items=%d want 3", len(pending.Items))
+	}
+	for _, r := range pending.Items {
+		if r.Status != "pending" {
+			t.Fatalf("expected pending got %s", r.Status)
+		}
+	}
+}
+
+func TestReservation_PickupRevalidatesUserAndBorrowLimit(t *testing.T) {
+	s := newTestService(t)
+	ctx := context.Background()
+	cat := mustCreateCategory(t, s, "电动工具")
+	uid := mustCreateUser(t, s, "取用校验", true)
+	reservedTool := mustCreateTool(t, s, "预约工具", cat, 2)
+	rid := mustCreateReservation(t, s, uid, reservedTool, 1)
+
+	if _, err := s.db.ExecContext(ctx, "UPDATE users SET enabled=0 WHERE id=?", uid); err != nil {
+		t.Fatalf("disable user: %v", err)
+	}
+	if _, err := s.Pickup(ctx, rid, PickupInput{}); err != ErrUserDisabled {
+		t.Fatalf("disabled pickup err=%v want ErrUserDisabled", err)
+	}
+	if _, err := s.db.ExecContext(ctx, "UPDATE users SET enabled=1 WHERE id=?", uid); err != nil {
+		t.Fatalf("enable user: %v", err)
+	}
+
+	for i := 0; i < maxUnreturnedBorrows; i++ {
+		tid := mustCreateTool(t, s, "借用工具", cat, 1)
+		if _, err := s.Borrow(ctx, BorrowInput{UserID: uid, ToolID: tid, ExpectedReturnDate: todayPlus(5)}); err != nil {
+			t.Fatalf("borrow %d: %v", i, err)
+		}
+	}
+	if _, err := s.Pickup(ctx, rid, PickupInput{}); err != ErrTooManyBorrow {
+		t.Fatalf("limited pickup err=%v want ErrTooManyBorrow", err)
+	}
+	r, err := s.GetReservation(ctx, rid)
+	if err != nil || r.Status != "pending" || r.BorrowOrderID != 0 {
+		t.Fatalf("reservation changed after rejected pickup: %+v err=%v", r, err)
+	}
+}
+
+func TestReservation_OperationLogs(t *testing.T) {
+	s := newTestService(t)
+	ctx := context.Background()
+	cat := mustCreateCategory(t, s, "电动工具")
+	uid := mustCreateUser(t, s, "日志用户", true)
+	tid := mustCreateTool(t, s, "日志工具", cat, 3)
+
+	cancelID := mustCreateReservation(t, s, uid, tid, 1)
+	if _, err := s.CancelReservation(ctx, cancelID); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	pickupID := mustCreateReservation(t, s, uid, tid, 1)
+	if _, err := s.Pickup(ctx, pickupID, PickupInput{}); err != nil {
+		t.Fatalf("pickup: %v", err)
+	}
+
+	var createCount, cancelCount, pickupCount int
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM operation_logs WHERE entity_type='reservation' AND operation_type='create'").Scan(&createCount); err != nil {
+		t.Fatalf("count create logs: %v", err)
+	}
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM operation_logs WHERE entity_type='reservation' AND operation_type='cancel'").Scan(&cancelCount); err != nil {
+		t.Fatalf("count cancel logs: %v", err)
+	}
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM operation_logs WHERE entity_type='reservation' AND operation_type='pickup'").Scan(&pickupCount); err != nil {
+		t.Fatalf("count pickup logs: %v", err)
+	}
+	if createCount != 2 || cancelCount != 1 || pickupCount != 1 {
+		t.Fatalf("reservation logs create/cancel/pickup=%d/%d/%d want 2/1/1", createCount, cancelCount, pickupCount)
+	}
+}
+
+func TestReservation_GetDetail(t *testing.T) {
+	s := newTestService(t)
+	ctx := context.Background()
+	cat := mustCreateCategory(t, s, "电动工具")
+	uid := mustCreateUser(t, s, "预约壬", true)
+	tid := mustCreateTool(t, s, "电钻", cat, 5)
+	rid := mustCreateReservation(t, s, uid, tid, 2)
+
+	r, err := s.GetReservation(ctx, rid)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if r.ID != rid || r.UserID != uid || r.ToolID != tid || r.Quantity != 2 || r.Status != "pending" {
+		t.Fatalf("detail mismatch: %+v", r)
+	}
+	if r.UserName == "" || r.ToolName == "" {
+		t.Fatalf("detail missing user/tool name")
+	}
+}
+
 func TestBorrow_SuccessAndStockDecrement(t *testing.T) {
 	s := newTestService(t)
 	ctx := context.Background()

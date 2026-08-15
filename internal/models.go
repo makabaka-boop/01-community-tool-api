@@ -54,6 +54,25 @@ type BorrowOrder struct {
 	UpdatedAt          string `json:"updated_at"`
 }
 
+// Reservation holds inventory for a user before the tool is picked up.
+type Reservation struct {
+	ID                 int64  `json:"id"`
+	UserID             int64  `json:"user_id"`
+	UserName           string `json:"user_name,omitempty"`
+	ToolID             int64  `json:"tool_id"`
+	ToolName           string `json:"tool_name,omitempty"`
+	CategoryName       string `json:"category_name,omitempty"`
+	Quantity           int    `json:"quantity"`
+	ReservationDate    string `json:"reservation_date"`
+	ExpectedPickupDate string `json:"expected_pickup_date"`
+	ExpectedReturnDate string `json:"expected_return_date"`
+	Status             string `json:"status"` // pending | cancelled | fulfilled
+	BorrowOrderID      int64  `json:"borrow_order_id,omitempty"`
+	Remark             string `json:"remark,omitempty"`
+	CreatedAt          string `json:"created_at"`
+	UpdatedAt          string `json:"updated_at"`
+}
+
 // OperationLog is an audit record for key operations.
 type OperationLog struct {
 	ID            int64  `json:"id"`
@@ -93,6 +112,15 @@ type ToolQuery struct {
 // BorrowQuery holds filter/paging params for listing borrow orders.
 type BorrowQuery struct {
 	Status   string // "" | borrowed | returned
+	UserID   int64
+	ToolID   int64
+	Page     int
+	PageSize int
+}
+
+// ReservationQuery holds filter/paging params for listing reservations.
+type ReservationQuery struct {
+	Status   string // "" | pending | cancelled | fulfilled
 	UserID   int64
 	ToolID   int64
 	Page     int
