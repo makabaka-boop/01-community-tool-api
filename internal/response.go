@@ -16,6 +16,7 @@ const (
 	CodeTooManyBorrow   = 1006
 	CodeDuplicateReturn = 1007
 	CodeConflict        = 1008
+	CodeLowCredit       = 1010 // 信用积分不足，无法借用
 	CodeInternal        = 5000
 )
 
@@ -42,6 +43,7 @@ var (
 	ErrTooManyBorrow   = NewAppError(CodeTooManyBorrow, http.StatusUnprocessableEntity, "该用户未归还借用单已达上限(5)")
 	ErrDuplicateReturn = NewAppError(CodeDuplicateReturn, http.StatusUnprocessableEntity, "该借用单已归还，请勿重复归还")
 	ErrConflict        = NewAppError(CodeConflict, http.StatusConflict, "资源冲突")
+	ErrLowCredit       = NewAppError(CodeLowCredit, http.StatusUnprocessableEntity, "信用积分不足，无法借用")
 	ErrInternal        = NewAppError(CodeInternal, http.StatusInternalServerError, "服务器内部错误")
 )
 

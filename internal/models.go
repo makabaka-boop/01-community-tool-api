@@ -6,12 +6,14 @@ import "time"
 
 // User is a property staff member or self-service terminal actor.
 type User struct {
-	ID        int64  `json:"id"`
-	Name      string `json:"name"`
-	Phone     string `json:"phone"`
-	Enabled   bool   `json:"enabled"`
-	CreatedAt string `json:"created_at"`
-	UpdatedAt string `json:"updated_at"`
+	ID          int64  `json:"id"`
+	Name        string `json:"name"`
+	Phone       string `json:"phone"`
+	Enabled     bool   `json:"enabled"`
+	Score       int    `json:"score"`
+	CreditLevel string `json:"credit_level"`
+	CreatedAt   string `json:"created_at"`
+	UpdatedAt   string `json:"updated_at"`
 }
 
 // Category groups tools (e.g. 电钻, 梯具).
@@ -97,6 +99,89 @@ type BorrowQuery struct {
 	ToolID   int64
 	Page     int
 	PageSize int
+}
+
+// ---------- Credit (iteration 3) ----------
+
+// Credit scoring constants. Documented in README.
+const (
+	CreditBaseScore  = 100 // initial score granted to every new user
+	CreditMinBorrow  = 60  // minimum score required to borrow a tool
+	CreditRewardGood = 5   // on-time good return reward
+	// overdue penalty: -2 per overdue day, capped per return
+	CreditPenaltyOverduePerDay = 2
+	CreditPenaltyOverdueCap    = 20
+	CreditPenaltyDamaged       = 15 // damaged return penalty
+	CreditPenaltyLost          = 40 // lost return penalty
+)
+
+// Credit transaction types.
+const (
+	CreditTxInit           = "init"            // account initialisation
+	CreditTxReward         = "reward"          // on-time good return reward
+	CreditTxPenaltyOverdue = "penalty_overdue" // overdue return penalty
+	CreditTxPenaltyDamaged = "penalty_damaged" // damaged return penalty
+	CreditTxPenaltyLost    = "penalty_lost"    // lost return penalty
+	CreditTxAdjust         = "adjust"          // manual adjustment
+)
+
+// Credit levels.
+const (
+	CreditLevelExcellent = "excellent" // >= 90
+	CreditLevelGood      = "good"      // 70..89
+	CreditLevelNormal    = "normal"    // 60..69
+	CreditLevelLow       = "low"       // < 60
+)
+
+// CreditLevel returns the human-readable level for a score.
+func CreditLevel(score int) string {
+	switch {
+	case score >= 90:
+		return CreditLevelExcellent
+	case score >= 70:
+		return CreditLevelGood
+	case score >= 60:
+		return CreditLevelNormal
+	default:
+		return CreditLevelLow
+	}
+}
+
+// CreditAccount is a user's current credit standing.
+type CreditAccount struct {
+	UserID    int64  `json:"user_id"`
+	UserName  string `json:"user_name,omitempty"`
+	Score     int    `json:"score"`
+	Level     string `json:"level"`
+	CreatedAt string `json:"created_at"`
+	UpdatedAt string `json:"updated_at"`
+}
+
+// CreditTransaction is one points change on a user's credit account.
+type CreditTransaction struct {
+	ID           int64  `json:"id"`
+	UserID       int64  `json:"user_id"`
+	Type         string `json:"type"` // init|reward|penalty_overdue|penalty_damaged|penalty_lost|adjust
+	Delta        int    `json:"delta"`
+	BalanceAfter int    `json:"balance_after"`
+	Reason       string `json:"reason,omitempty"`
+	RefOrderID   int64  `json:"ref_order_id,omitempty"`
+	CreatedAt    string `json:"created_at"`
+}
+
+// CreditQuery holds filter/paging params for listing credit transactions.
+type CreditQuery struct {
+	UserID   int64
+	Type     string // "" | init | reward | penalty_overdue | penalty_damaged | penalty_lost | adjust
+	Page     int
+	PageSize int
+}
+
+// AdjustInput is the payload for a manual credit adjustment.
+type AdjustInput struct {
+	UserID int64  `json:"user_id"`
+	Delta  int    `json:"delta"`  // may be positive or negative
+	Reason string `json:"reason"` // free-text justification
 }
 
 // nowTS returns a full timestamp string.

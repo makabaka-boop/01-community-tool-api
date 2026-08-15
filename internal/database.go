@@ -72,6 +72,27 @@ CREATE TABLE IF NOT EXISTS operation_logs (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_logs_entity ON operation_logs(entity_type, entity_id);
+
+CREATE TABLE IF NOT EXISTS credit_accounts (
+    user_id INTEGER PRIMARY KEY,
+    score INTEGER NOT NULL DEFAULT 100,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS credit_transactions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    type TEXT NOT NULL,            -- init|reward|penalty_overdue|penalty_damaged|penalty_lost|adjust
+    delta INTEGER NOT NULL,        -- points change, may be negative
+    balance_after INTEGER NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    ref_order_id INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_credit_tx_user ON credit_transactions(user_id);
+CREATE INDEX IF NOT EXISTS idx_credit_tx_type ON credit_transactions(type);
+CREATE INDEX IF NOT EXISTS idx_credit_tx_created ON credit_transactions(created_at);
 `
 
 // OpenDB opens (or creates) the SQLite database at path, applies migrations and
@@ -96,7 +117,58 @@ func OpenDB(path string) (*sql.DB, error) {
 		db.Close()
 		return nil, fmt.Errorf("seed: %w", err)
 	}
+	if err := migrateBackfillCredit(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate credit: %w", err)
+	}
 	return db, nil
+}
+
+// migrateBackfillCredit ensures every existing user has a credit account.
+// Users created before the credit module was introduced are initialised with
+// the default base score and a single "init" transaction. Idempotent.
+func migrateBackfillCredit(db *sql.DB) error {
+	rows, err := db.Query("SELECT id FROM users WHERE deleted_at='' AND id NOT IN (SELECT user_id FROM credit_accounts)")
+	if err != nil {
+		return err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if len(ids) == 0 {
+		return nil
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	ts := nowTS()
+	for _, id := range ids {
+		if _, err := tx.Exec(
+			"INSERT INTO credit_accounts(user_id, score, created_at, updated_at) VALUES(?,?,?,?)",
+			id, CreditBaseScore, ts, ts); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if _, err := tx.Exec(
+			"INSERT INTO credit_transactions(user_id, type, delta, balance_after, reason, ref_order_id, created_at) VALUES(?,?,?,?,?,0,?)",
+			id, CreditTxInit, CreditBaseScore, CreditBaseScore, "账户初始化", ts); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // seed inserts a small set of example categories on first run only.

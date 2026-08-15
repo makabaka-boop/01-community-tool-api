@@ -44,6 +44,12 @@ func NewRouter(h *Handler) http.Handler {
 	mux.HandleFunc("GET "+api+"/stats/overdue", h.StatsOverdue)
 	mux.HandleFunc("GET "+api+"/stats/popular-tools", h.StatsPopularTools)
 
+	// Credit (iteration 3)
+	mux.HandleFunc("GET "+api+"/users/{id}/credit", h.GetUserCredit)
+	mux.HandleFunc("GET "+api+"/credit/transactions", h.ListCreditTransactions)
+	mux.HandleFunc("POST "+api+"/credit/adjust", h.AdjustCredit)
+	mux.HandleFunc("GET "+api+"/credit/ranking", h.CreditRanking)
+
 	// Operation logs (audit)
 	mux.HandleFunc("GET "+api+"/logs", h.ListLogs)
 

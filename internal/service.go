@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -43,14 +45,22 @@ func (s *Service) txRun(ctx context.Context, fn func(*sql.Tx) error) error {
 	return nil
 }
 
-func (s *Service) audit(tx *sql.Tx, op, etype string, eid int64, detail string) {
-	_, _ = tx.Exec(
+// audit writes an audit log row within an open transaction. The error is
+// returned rather than ignored so callers can abort the transaction when the
+// audit write fails, keeping the audited operation and its audit record atomic:
+// either both commit or both roll back.
+func (s *Service) audit(tx *sql.Tx, op, etype string, eid int64, detail string) error {
+	_, err := tx.Exec(
 		"INSERT INTO operation_logs(operation_type, entity_type, entity_id, operator, detail, created_at) VALUES(?,?,?,?,?,?)",
 		op, etype, eid, "system", detail, nowTS(),
 	)
+	return err
 }
 
 // ---------- pagination helpers ----------
+
+// itoa is a stdlib-free int->string for embedding constants into SQL.
+func itoa(n int) string { return strconv.Itoa(n) }
 
 func clampPage(p int) int {
 	if p < 1 {
@@ -186,9 +196,9 @@ func (s *Service) ListUsers(ctx context.Context, q BorrowQuery) (PagedResult[Use
 	if err := s.db.QueryRowContext(ctx, countSQL, args...).Scan(&total); err != nil {
 		return PagedResult[User]{}, err
 	}
-	listSQL := "SELECT id, name, phone, enabled, created_at, updated_at FROM users WHERE deleted_at=''"
+	listSQL := "SELECT u.id, u.name, u.phone, u.enabled, COALESCE(c.score," + itoa(CreditBaseScore) + "), u.created_at, u.updated_at FROM users u LEFT JOIN credit_accounts c ON c.user_id=u.id WHERE u.deleted_at=''"
 	args2 := append([]any{}, args...)
-	listSQL += " ORDER BY id DESC LIMIT ? OFFSET ?"
+	listSQL += " ORDER BY u.id DESC LIMIT ? OFFSET ?"
 	args2 = append(args2, q.PageSize, (q.Page-1)*q.PageSize)
 	rows, err := s.db.QueryContext(ctx, listSQL, args2...)
 	if err != nil {
@@ -199,10 +209,11 @@ func (s *Service) ListUsers(ctx context.Context, q BorrowQuery) (PagedResult[Use
 	for rows.Next() {
 		var u User
 		var en int
-		if err := rows.Scan(&u.ID, &u.Name, &u.Phone, &en, &u.CreatedAt, &u.UpdatedAt); err != nil {
+		if err := rows.Scan(&u.ID, &u.Name, &u.Phone, &en, &u.Score, &u.CreatedAt, &u.UpdatedAt); err != nil {
 			return PagedResult[User]{}, err
 		}
 		u.Enabled = en == 1
+		u.CreditLevel = CreditLevel(u.Score)
 		items = append(items, u)
 	}
 	return PagedResult[User]{Items: items, Page: Pagination{Page: q.Page, PageSize: q.PageSize, Total: total, TotalPage: totalPage(total, q.PageSize)}}, rows.Err()
@@ -212,12 +223,13 @@ func (s *Service) GetUser(ctx context.Context, id int64) (User, error) {
 	var u User
 	var en int
 	err := s.db.QueryRowContext(ctx,
-		"SELECT id, name, phone, enabled, created_at, updated_at FROM users WHERE id=? AND deleted_at=''", id).
-		Scan(&u.ID, &u.Name, &u.Phone, &en, &u.CreatedAt, &u.UpdatedAt)
+		"SELECT u.id, u.name, u.phone, u.enabled, COALESCE(c.score,"+itoa(CreditBaseScore)+"), u.created_at, u.updated_at FROM users u LEFT JOIN credit_accounts c ON c.user_id=u.id WHERE u.id=? AND u.deleted_at=''", id).
+		Scan(&u.ID, &u.Name, &u.Phone, &en, &u.Score, &u.CreatedAt, &u.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return u, ErrNotFound
 	}
 	u.Enabled = en == 1
+	u.CreditLevel = CreditLevel(u.Score)
 	return u, err
 }
 
@@ -236,15 +248,39 @@ func (s *Service) CreateUser(ctx context.Context, in UserInput) (User, error) {
 		enabled = 0
 	}
 	ts := nowTS()
-	res, err := s.db.ExecContext(ctx,
-		"INSERT INTO users(name, phone, enabled, created_at, updated_at, deleted_at) VALUES(?,?,?,?,?,'')",
-		strings.TrimSpace(in.Name), in.Phone, enabled, ts, ts)
+	var u User
+	err := s.txRun(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx,
+			"INSERT INTO users(name, phone, enabled, created_at, updated_at, deleted_at) VALUES(?,?,?,?,?,'')",
+			strings.TrimSpace(in.Name), in.Phone, enabled, ts, ts)
+		if err != nil {
+			return err
+		}
+		id, _ := res.LastInsertId()
+		// initialise the credit account with the base score and an init txn.
+		if _, err := tx.ExecContext(ctx,
+			"INSERT INTO credit_accounts(user_id, score, created_at, updated_at) VALUES(?,?,?,?)",
+			id, CreditBaseScore, ts, ts); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			"INSERT INTO credit_transactions(user_id, type, delta, balance_after, reason, ref_order_id, created_at) VALUES(?,?,?,?,?,0,?)",
+			id, CreditTxInit, CreditBaseScore, CreditBaseScore, "账户初始化", ts); err != nil {
+			return err
+		}
+		if err := s.audit(tx, "create", "user", id, "name="+strings.TrimSpace(in.Name)); err != nil {
+			return err
+		}
+		u = User{
+			ID: id, Name: strings.TrimSpace(in.Name), Phone: in.Phone,
+			Enabled: enabled == 1, Score: CreditBaseScore, CreditLevel: CreditLevel(CreditBaseScore),
+			CreatedAt: ts, UpdatedAt: ts,
+		}
+		return nil
+	})
 	if err != nil {
 		return User{}, err
 	}
-	id, _ := res.LastInsertId()
-	u := User{ID: id, Name: strings.TrimSpace(in.Name), Phone: in.Phone, Enabled: enabled == 1, CreatedAt: ts, UpdatedAt: ts}
-	s.audit2(ctx, "create", "user", id, "name="+u.Name)
 	return u, nil
 }
 
@@ -473,6 +509,16 @@ func (s *Service) Borrow(ctx context.Context, in BorrowInput) (BorrowOrder, erro
 		if enabled != 1 {
 			return ErrUserDisabled
 		}
+		// 1b. access control: credit score must meet the minimum threshold.
+		var score int
+		if err := tx.QueryRowContext(ctx,
+			"SELECT COALESCE((SELECT score FROM credit_accounts WHERE user_id=?), ?)", in.UserID, CreditBaseScore).Scan(&score); err != nil {
+			return err
+		}
+		if score < CreditMinBorrow {
+			return NewAppError(CodeLowCredit, http.StatusUnprocessableEntity,
+				fmt.Sprintf("信用积分不足，当前 %d，需达到 %d 方可借用", score, CreditMinBorrow))
+		}
 		// 2. validate tool stock.
 		var available int
 		var toolName string
@@ -517,7 +563,9 @@ func (s *Service) Borrow(ctx context.Context, in BorrowInput) (BorrowOrder, erro
 			Quantity: in.Quantity, BorrowDate: in.BorrowDate, ExpectedReturnDate: in.ExpectedReturnDate,
 			Status: "borrowed", Remark: in.Remark, CreatedAt: ts, UpdatedAt: ts,
 		}
-		s.audit(tx, "borrow", "borrow", id, fmt.Sprintf("user=%d tool=%d qty=%d", in.UserID, in.ToolID, in.Quantity))
+		if err := s.audit(tx, "borrow", "borrow", id, fmt.Sprintf("user=%d tool=%d qty=%d", in.UserID, in.ToolID, in.Quantity)); err != nil {
+			return err
+		}
 		return nil
 	})
 	if err != nil {
@@ -590,11 +638,28 @@ func (s *Service) Return(ctx context.Context, id int64, in ReturnInput) (BorrowO
 			in.ActualReturnDate, in.Condition, in.Remark, overdue, ts, id); err != nil {
 			return err
 		}
+		// credit scoring: each applicable rule produces its own transaction
+		// row, applied inside the SAME transaction as the return so the
+		// order status and points change commit or roll back together.
+		changes := creditChangesForReturn(in.Condition, overdue)
+		for _, c := range changes {
+			if _, err := s.applyCreditTx(ctx, tx, b.UserID, c.typ, c.delta, c.reason, id); err != nil {
+				return err
+			}
+		}
 		out, err = s.getBorrowInTx(ctx, tx, id)
 		if err != nil {
 			return err
 		}
-		s.audit(tx, "return", "borrow", id, fmt.Sprintf("condition=%s overdue=%d", in.Condition, overdue))
+		// audit log records the return together with the net credit change.
+		net := 0
+		for _, c := range changes {
+			net += c.delta
+		}
+		if err := s.audit(tx, "return", "borrow", id,
+			fmt.Sprintf("condition=%s overdue=%d credit=%+d", in.Condition, overdue, net)); err != nil {
+			return err
+		}
 		return nil
 	})
 	if err != nil {
@@ -749,6 +814,266 @@ func scanBorrows(rows *sql.Rows, err error) ([]BorrowOrder, error) {
 			return nil, err
 		}
 		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+// ---------- Credit (iteration 3) ----------
+
+// creditChange describes one rule-driven points change applied on return.
+type creditChange struct {
+	typ    string // CreditTx* constant
+	delta  int
+	reason string
+}
+
+// creditChangesForReturn computes the ordered list of credit changes that a
+// return produces, based on the return condition and overdue days.
+//
+//   - on-time good return: +RewardGood (reward)
+//   - overdue (any condition): -min(overdue*PerDay, Cap) (penalty_overdue)
+//   - damaged return: -PenaltyDamaged (penalty_damaged)
+//   - lost return: -PenaltyLost (penalty_lost)
+//
+// A damaged-and-overdue return therefore yields two flow records. A good
+// overdue return yields only the overdue penalty (the reward is forfeited).
+func creditChangesForReturn(condition string, overdue int) []creditChange {
+	var out []creditChange
+	if overdue > 0 {
+		penalty := overdue * CreditPenaltyOverduePerDay
+		if penalty > CreditPenaltyOverdueCap {
+			penalty = CreditPenaltyOverdueCap
+		}
+		out = append(out, creditChange{
+			typ:    CreditTxPenaltyOverdue,
+			delta:  -penalty,
+			reason: fmt.Sprintf("逾期归还，逾期 %d 天", overdue),
+		})
+	}
+	switch condition {
+	case "good":
+		if overdue == 0 {
+			out = append(out, creditChange{
+				typ:    CreditTxReward,
+				delta:  CreditRewardGood,
+				reason: "按期完好归还",
+			})
+		}
+	case "damaged":
+		out = append(out, creditChange{
+			typ:    CreditTxPenaltyDamaged,
+			delta:  -CreditPenaltyDamaged,
+			reason: "归还工具损坏",
+		})
+	case "lost":
+		out = append(out, creditChange{
+			typ:    CreditTxPenaltyLost,
+			delta:  -CreditPenaltyLost,
+			reason: "归还工具丢失",
+		})
+	}
+	return out
+}
+
+// ensureCreditAccountInTx creates a base-score credit account for the user if
+// one does not yet exist, returning the current score. Used defensively so the
+// return flow never fails just because an account row is missing.
+func (s *Service) ensureCreditAccountInTx(ctx context.Context, tx *sql.Tx, userID int64) (int, error) {
+	var score int
+	err := tx.QueryRowContext(ctx, "SELECT score FROM credit_accounts WHERE user_id=?", userID).Scan(&score)
+	if err == nil {
+		return score, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	ts := nowTS()
+	score = CreditBaseScore
+	if _, err := tx.ExecContext(ctx,
+		"INSERT INTO credit_accounts(user_id, score, created_at, updated_at) VALUES(?,?,?,?)",
+		userID, score, ts, ts); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		"INSERT INTO credit_transactions(user_id, type, delta, balance_after, reason, ref_order_id, created_at) VALUES(?,?,?,?,?,0,?)",
+		userID, CreditTxInit, score, score, "账户初始化", ts); err != nil {
+		return 0, err
+	}
+	return score, nil
+}
+
+// applyCreditTx mutates a user's credit account inside an open transaction,
+// recording a flow row with the post-change balance. Returns the new balance.
+//
+// The recorded delta is the ACTUAL applied change (balance_after -
+// balance_before), not the rule's nominal delta. This keeps the ledger
+// reconcilable — summing every transaction's delta reproduces the current
+// balance — even when the non-negative floor clamps the result: a -40 penalty
+// applied to a score of 30 records delta=-30, balance_after=0.
+func (s *Service) applyCreditTx(ctx context.Context, tx *sql.Tx, userID int64, typ string, delta int, reason string, refOrderID int64) (int, error) {
+	cur, err := s.ensureCreditAccountInTx(ctx, tx, userID)
+	if err != nil {
+		return 0, err
+	}
+	balance := cur + delta
+	if balance < 0 {
+		balance = 0 // credit never goes negative
+	}
+	actualDelta := balance - cur
+	ts := nowTS()
+	if _, err := tx.ExecContext(ctx,
+		"UPDATE credit_accounts SET score=?, updated_at=? WHERE user_id=?", balance, ts, userID); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		"INSERT INTO credit_transactions(user_id, type, delta, balance_after, reason, ref_order_id, created_at) VALUES(?,?,?,?,?,?,?)",
+		userID, typ, actualDelta, balance, reason, refOrderID, ts); err != nil {
+		return 0, err
+	}
+	return balance, nil
+}
+
+// GetUserCredit returns a user's credit account detail with level.
+func (s *Service) GetUserCredit(ctx context.Context, userID int64) (CreditAccount, error) {
+	var a CreditAccount
+	var score int
+	err := s.db.QueryRowContext(ctx,
+		"SELECT c.user_id, COALESCE(u.name,''), c.score, c.created_at, c.updated_at FROM credit_accounts c LEFT JOIN users u ON u.id=c.user_id WHERE c.user_id=?", userID).
+		Scan(&a.UserID, &a.UserName, &score, &a.CreatedAt, &a.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return a, ErrNotFound
+	}
+	if err != nil {
+		return a, err
+	}
+	a.Score = score
+	a.Level = CreditLevel(score)
+	return a, nil
+}
+
+// ListCreditTransactions returns a paginated list of credit flow records.
+//
+// NOTE (defect a): the `type` filter narrows the returned rows but is NOT
+// applied to the COUNT(*) used for the paging total, so page.total counts all
+// of the user's transactions regardless of the type filter. This is an
+// intentional pre-placed defect.
+func (s *Service) ListCreditTransactions(ctx context.Context, q CreditQuery) (PagedResult[CreditTransaction], error) {
+	q.Page = clampPage(q.Page)
+	q.PageSize = clampPageSize(q.PageSize)
+
+	// DEFECT (a): total ignores the type filter.
+	var total int
+	countSQL := "SELECT COUNT(*) FROM credit_transactions WHERE 1=1"
+	countArgs := []any{}
+	if q.UserID != 0 {
+		countSQL += " AND user_id=?"
+		countArgs = append(countArgs, q.UserID)
+	}
+	if err := s.db.QueryRowContext(ctx, countSQL, countArgs...).Scan(&total); err != nil {
+		return PagedResult[CreditTransaction]{}, err
+	}
+
+	listSQL := "SELECT id, user_id, type, delta, balance_after, reason, ref_order_id, created_at FROM credit_transactions WHERE 1=1"
+	args := []any{}
+	if q.UserID != 0 {
+		listSQL += " AND user_id=?"
+		args = append(args, q.UserID)
+	}
+	if q.Type != "" {
+		listSQL += " AND type=?"
+		args = append(args, q.Type)
+	}
+	listSQL += " ORDER BY id DESC LIMIT ? OFFSET ?"
+	args = append(args, q.PageSize, (q.Page-1)*q.PageSize)
+	rows, err := s.db.QueryContext(ctx, listSQL, args...)
+	if err != nil {
+		return PagedResult[CreditTransaction]{}, err
+	}
+	defer rows.Close()
+	items := []CreditTransaction{}
+	for rows.Next() {
+		var t CreditTransaction
+		if err := rows.Scan(&t.ID, &t.UserID, &t.Type, &t.Delta, &t.BalanceAfter, &t.Reason, &t.RefOrderID, &t.CreatedAt); err != nil {
+			return PagedResult[CreditTransaction]{}, err
+		}
+		items = append(items, t)
+	}
+	return PagedResult[CreditTransaction]{Items: items, Page: Pagination{Page: q.Page, PageSize: q.PageSize, Total: total, TotalPage: totalPage(total, q.PageSize)}}, rows.Err()
+}
+
+// AdjustCredit applies a manual points adjustment to a user. The change is
+// recorded as a credit transaction and an audit log entry is written.
+//
+// NOTE (defect c): the audit log entry records only the delta, omitting the
+// adjustment reason supplied by the caller. This is an intentional
+// pre-placed defect.
+func (s *Service) AdjustCredit(ctx context.Context, in AdjustInput) (CreditAccount, error) {
+	if in.UserID == 0 {
+		return CreditAccount{}, ErrInvalidParam
+	}
+	if in.Delta == 0 {
+		return CreditAccount{}, NewAppError(CodeInvalidParam, http.StatusBadRequest, "调整积分不能为 0")
+	}
+	if strings.TrimSpace(in.Reason) == "" {
+		return CreditAccount{}, NewAppError(CodeInvalidParam, http.StatusBadRequest, "调整原因不能为空")
+	}
+	var balance int
+	err := s.txRun(ctx, func(tx *sql.Tx) error {
+		// user must exist.
+		var n int
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM users WHERE id=? AND deleted_at=''", in.UserID).Scan(&n); err != nil {
+			return err
+		}
+		if n == 0 {
+			return ErrNotFound
+		}
+		var berr error
+		balance, berr = s.applyCreditTx(ctx, tx, in.UserID, CreditTxAdjust, in.Delta, strings.TrimSpace(in.Reason), 0)
+		if berr != nil {
+			return berr
+		}
+		// DEFECT (c): the audit detail records the delta but NOT the reason.
+		if err := s.audit(tx, "adjust", "credit", in.UserID, fmt.Sprintf("delta=%+d", in.Delta)); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return CreditAccount{}, err
+	}
+	_ = balance
+	return s.GetUserCredit(ctx, in.UserID)
+}
+
+// CreditRanking returns users ranked by current credit score, descending.
+//
+// NOTE (defect b): the query orders only by score DESC with no tiebreaker, so
+// users sharing a score are returned in an undefined (rowid/insertion) order.
+// This is an intentional pre-placed defect.
+func (s *Service) CreditRanking(ctx context.Context, limit int) ([]CreditAccount, error) {
+	if limit < 1 || limit > 100 {
+		limit = 10
+	}
+	// DEFECT (b): no secondary sort key for tied scores.
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT c.user_id, COALESCE(u.name,''), c.score, c.created_at, c.updated_at
+		 FROM credit_accounts c LEFT JOIN users u ON u.id=c.user_id
+		 WHERE u.deleted_at=''
+		 ORDER BY c.score DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []CreditAccount{}
+	for rows.Next() {
+		var a CreditAccount
+		var score int
+		if err := rows.Scan(&a.UserID, &a.UserName, &score, &a.CreatedAt, &a.UpdatedAt); err != nil {
+			return nil, err
+		}
+		a.Score = score
+		a.Level = CreditLevel(score)
+		out = append(out, a)
 	}
 	return out, rows.Err()
 }

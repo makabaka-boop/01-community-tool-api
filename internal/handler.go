@@ -387,6 +387,72 @@ func (h *Handler) StatsPopularTools(w http.ResponseWriter, r *http.Request) {
 	WriteOK(w, items)
 }
 
+// ---------- Credit ----------
+
+// GET /api/v1/users/{id}/credit
+func (h *Handler) GetUserCredit(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	a, err := h.svc.GetUserCredit(r.Context(), id)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	WriteOK(w, a)
+}
+
+// GET /api/v1/credit/transactions?user_id=&type=&page=&page_size=
+func (h *Handler) ListCreditTransactions(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	typ := q.Get("type")
+	switch typ {
+	case CreditTxInit, CreditTxReward, CreditTxPenaltyOverdue, CreditTxPenaltyDamaged, CreditTxPenaltyLost, CreditTxAdjust:
+		// keep
+	default:
+		typ = ""
+	}
+	res, err := h.svc.ListCreditTransactions(r.Context(), CreditQuery{
+		UserID:   int64(atoiDef(q.Get("user_id"), 0)),
+		Type:     typ,
+		Page:     atoiDef(q.Get("page"), 1),
+		PageSize: atoiDef(q.Get("page_size"), 20),
+	})
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	WriteOK(w, res)
+}
+
+// POST /api/v1/credit/adjust
+func (h *Handler) AdjustCredit(w http.ResponseWriter, r *http.Request) {
+	var in AdjustInput
+	if err := ReadJSON(r, &in); err != nil {
+		WriteError(w, err)
+		return
+	}
+	a, err := h.svc.AdjustCredit(r.Context(), in)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	WriteOK(w, a)
+}
+
+// GET /api/v1/credit/ranking?limit=
+func (h *Handler) CreditRanking(w http.ResponseWriter, r *http.Request) {
+	limit := atoiDef(r.URL.Query().Get("limit"), 10)
+	items, err := h.svc.CreditRanking(r.Context(), limit)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	WriteOK(w, items)
+}
+
 // ---------- Logs ----------
 
 func (h *Handler) ListLogs(w http.ResponseWriter, r *http.Request) {
