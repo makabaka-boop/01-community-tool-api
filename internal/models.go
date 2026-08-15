@@ -58,7 +58,7 @@ type BorrowOrder struct {
 type OperationLog struct {
 	ID            int64  `json:"id"`
 	OperationType string `json:"operation_type"` // borrow|return|create|update|delete
-	EntityType    string `json:"entity_type"`    // user|tool|category|borrow
+	EntityType    string `json:"entity_type"`    // user|tool|category|borrow|repair
 	EntityID      int64  `json:"entity_id"`
 	Operator      string `json:"operator"`
 	Detail        string `json:"detail,omitempty"`
@@ -97,6 +97,51 @@ type BorrowQuery struct {
 	ToolID   int64
 	Page     int
 	PageSize int
+}
+
+// RepairOrder tracks a damaged quantity until it is repaired or scrapped.
+type RepairOrder struct {
+	ID            int64  `json:"id"`
+	ToolID        int64  `json:"tool_id"`
+	ToolName      string `json:"tool_name,omitempty"`
+	BorrowOrderID int64  `json:"borrow_order_id"`
+	Quantity      int    `json:"quantity"`
+	Status        string `json:"status"` // pending|repairing|repaired|scrapped|cancelled
+	Remark        string `json:"remark,omitempty"`
+	CreatedAt     string `json:"created_at"`
+	UpdatedAt     string `json:"updated_at"`
+	CompletedAt   string `json:"completed_at,omitempty"`
+}
+
+// RepairRecord is an immutable processing history entry.
+type RepairRecord struct {
+	ID         int64  `json:"id"`
+	RepairID   int64  `json:"repair_id"`
+	FromStatus string `json:"from_status,omitempty"`
+	ToStatus   string `json:"to_status"`
+	Remark     string `json:"remark,omitempty"`
+	Operator   string `json:"operator"`
+	CreatedAt  string `json:"created_at"`
+}
+
+type RepairQuery struct {
+	Status        string
+	ToolID        int64
+	BorrowOrderID int64
+	StartDate     string
+	EndDate       string
+	Page          int
+	PageSize      int
+}
+
+type RepairStats struct {
+	Total     int `json:"total"`
+	Quantity  int `json:"quantity"`
+	Pending   int `json:"pending"`
+	Repairing int `json:"repairing"`
+	Repaired  int `json:"repaired"`
+	Scrapped  int `json:"scrapped"`
+	Cancelled int `json:"cancelled"`
 }
 
 // nowTS returns a full timestamp string.

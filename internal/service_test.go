@@ -187,6 +187,66 @@ func TestReturn_DamagedRequiresRemark(t *testing.T) {
 	if _, err := s.Return(ctx, b.ID, ReturnInput{Condition: "damaged", Remark: "钻头断裂"}); err != nil {
 		t.Fatalf("return damaged with remark: %v", err)
 	}
+	tool, _ := s.GetTool(ctx, tid)
+	if tool.Available != 1 {
+		t.Fatalf("damaged return available=%d want 1", tool.Available)
+	}
+	repairs, err := s.ListRepairs(ctx, RepairQuery{Page: 1, PageSize: 10})
+	if err != nil || len(repairs.Items) != 1 {
+		t.Fatalf("repairs=%+v err=%v want one repair", repairs.Items, err)
+	}
+	if repairs.Items[0].BorrowOrderID != b.ID || repairs.Items[0].Quantity != 1 || repairs.Items[0].Status != RepairPending {
+		t.Fatalf("repair=%+v", repairs.Items[0])
+	}
+}
+
+func TestRepairStatusTransitionsRestoreOrScrap(t *testing.T) {
+	s := newTestService(t)
+	ctx := context.Background()
+	cat := mustCreateCategory(t, s, "电动工具")
+	uid := mustCreateUser(t, s, "维修用户", true)
+	tid := mustCreateTool(t, s, "电钻", cat, 3)
+	b, _ := s.Borrow(ctx, BorrowInput{UserID: uid, ToolID: tid, Quantity: 2, ExpectedReturnDate: todayPlus(1)})
+	_, err := s.Return(ctx, b.ID, ReturnInput{Condition: "damaged", Remark: "机身裂开"})
+	if err != nil {
+		t.Fatalf("return damaged: %v", err)
+	}
+	repairs, _ := s.ListRepairs(ctx, RepairQuery{Page: 1, PageSize: 10})
+	rid := repairs.Items[0].ID
+	if _, err := s.UpdateRepairStatus(ctx, rid, Repairing, "已送修"); err != nil {
+		t.Fatalf("repairing: %v", err)
+	}
+	if _, err := s.UpdateRepairStatus(ctx, rid, RepairRepaired, "更换零件"); err != nil {
+		t.Fatalf("repaired: %v", err)
+	}
+	tool, _ := s.GetTool(ctx, tid)
+	if tool.Available != 3 || tool.Total != 3 {
+		t.Fatalf("repaired tool=%+v want available/total 3/3", tool)
+	}
+	if _, err := s.UpdateRepairStatus(ctx, rid, RepairScrapped, "重复报废"); err != ErrRepairTransition {
+		t.Fatalf("terminal transition err=%v want ErrRepairTransition", err)
+	}
+
+	b2, _ := s.Borrow(ctx, BorrowInput{UserID: uid, ToolID: tid, Quantity: 1, ExpectedReturnDate: todayPlus(1)})
+	_, _ = s.Return(ctx, b2.ID, ReturnInput{Condition: "damaged", Remark: "无法修复"})
+	repairs, _ = s.ListRepairs(ctx, RepairQuery{Page: 1, PageSize: 10})
+	var scrapID int64
+	for _, r := range repairs.Items {
+		if r.BorrowOrderID == b2.ID {
+			scrapID = r.ID
+		}
+	}
+	if _, err := s.UpdateRepairStatus(ctx, scrapID, RepairScrapped, "报废"); err != nil {
+		t.Fatalf("scrapped: %v", err)
+	}
+	tool, _ = s.GetTool(ctx, tid)
+	if tool.Total != 2 || tool.Available != 2 {
+		t.Fatalf("scrapped tool=%+v want available/total 2/2", tool)
+	}
+	records, err := s.ListRepairRecords(ctx, scrapID)
+	if err != nil || len(records) != 2 {
+		t.Fatalf("records=%+v err=%v want initial+transition", records, err)
+	}
 }
 
 func TestReturn_LostDoesNotRestoreStock(t *testing.T) {

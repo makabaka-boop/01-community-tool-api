@@ -7,16 +7,18 @@ import (
 
 // Standard business error codes.
 const (
-	CodeOK              = 0
-	CodeInvalidParam    = 1001
-	CodeNotFound        = 1002
-	CodeUserDisabled    = 1003
-	CodeNoStock         = 1004
-	CodeDateTooEarly    = 1005
-	CodeTooManyBorrow   = 1006
-	CodeDuplicateReturn = 1007
-	CodeConflict        = 1008
-	CodeInternal        = 5000
+	CodeOK                  = 0
+	CodeInvalidParam        = 1001
+	CodeNotFound            = 1002
+	CodeUserDisabled        = 1003
+	CodeNoStock             = 1004
+	CodeDateTooEarly        = 1005
+	CodeTooManyBorrow       = 1006
+	CodeDuplicateReturn     = 1007
+	CodeConflict            = 1008
+	CodeInvalidRepairStatus = 1010
+	CodeRepairTransition    = 1011
+	CodeInternal            = 5000
 )
 
 // AppError carries a business error code, message and HTTP status.
@@ -34,15 +36,17 @@ func NewAppError(code int, httpStatus int, msg string) *AppError {
 
 // Sentinel business errors used across the service.
 var (
-	ErrInvalidParam    = NewAppError(CodeInvalidParam, http.StatusBadRequest, "参数校验失败")
-	ErrNotFound        = NewAppError(CodeNotFound, http.StatusNotFound, "资源不存在")
-	ErrUserDisabled    = NewAppError(CodeUserDisabled, http.StatusUnprocessableEntity, "用户已停用")
-	ErrNoStock         = NewAppError(CodeNoStock, http.StatusUnprocessableEntity, "库存不足")
-	ErrDateTooEarly    = NewAppError(CodeDateTooEarly, http.StatusUnprocessableEntity, "预计归还日期不能早于当天")
-	ErrTooManyBorrow   = NewAppError(CodeTooManyBorrow, http.StatusUnprocessableEntity, "该用户未归还借用单已达上限(5)")
-	ErrDuplicateReturn = NewAppError(CodeDuplicateReturn, http.StatusUnprocessableEntity, "该借用单已归还，请勿重复归还")
-	ErrConflict        = NewAppError(CodeConflict, http.StatusConflict, "资源冲突")
-	ErrInternal        = NewAppError(CodeInternal, http.StatusInternalServerError, "服务器内部错误")
+	ErrInvalidParam        = NewAppError(CodeInvalidParam, http.StatusBadRequest, "参数校验失败")
+	ErrNotFound            = NewAppError(CodeNotFound, http.StatusNotFound, "资源不存在")
+	ErrUserDisabled        = NewAppError(CodeUserDisabled, http.StatusUnprocessableEntity, "用户已停用")
+	ErrNoStock             = NewAppError(CodeNoStock, http.StatusUnprocessableEntity, "库存不足")
+	ErrDateTooEarly        = NewAppError(CodeDateTooEarly, http.StatusUnprocessableEntity, "预计归还日期不能早于当天")
+	ErrTooManyBorrow       = NewAppError(CodeTooManyBorrow, http.StatusUnprocessableEntity, "该用户未归还借用单已达上限(5)")
+	ErrDuplicateReturn     = NewAppError(CodeDuplicateReturn, http.StatusUnprocessableEntity, "该借用单已归还，请勿重复归还")
+	ErrConflict            = NewAppError(CodeConflict, http.StatusConflict, "资源冲突")
+	ErrInvalidRepairStatus = NewAppError(CodeInvalidRepairStatus, http.StatusBadRequest, "维修状态无效")
+	ErrRepairTransition    = NewAppError(CodeRepairTransition, http.StatusUnprocessableEntity, "维修状态无法流转")
+	ErrInternal            = NewAppError(CodeInternal, http.StatusInternalServerError, "服务器内部错误")
 )
 
 // Envelope is the unified API response structure.

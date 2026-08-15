@@ -56,6 +56,8 @@ DB_PATH=/tmp/community.db go run .
 | 1006 | 422 | 未归还借用单已达上限(5) |
 | 1007 | 422 | 该借用单已归还（重复归还） |
 | 1008 | 409 | 资源冲突（名称重复/存在未归还借用） |
+| 1010 | 400 | 维修状态无效 |
+| 1011 | 422 | 维修状态无法流转 |
 | 1009 | 405 | 方法不允许 |
 | 5000 | 500 | 服务器内部错误 |
 
@@ -65,6 +67,8 @@ DB_PATH=/tmp/community.db go run .
 - **categories** 分类：id, name(唯一), description, 软删除
 - **tools** 工具：id, name, category_id, total, available, description, 软删除
 - **borrow_orders** 借用单：id, user_id, tool_id, quantity, borrow_date, expected_return_date, actual_return_date, status(borrowed/returned), condition(good/damaged/lost), remark, overdue_days
+- **repair_orders** 维修单：id, tool_id, borrow_order_id, quantity, status(pending/repairing/repaired/scrapped/cancelled), remark, completed_at
+- **repair_records** 维修处理记录：维修单每次状态变化的前后状态、备注、操作人和时间
 - **operation_logs** 操作记录（审计）：id, operation_type, entity_type, entity_id, operator, detail, created_at
 
 ## 接口一览（前缀 `/api/v1`）
@@ -81,9 +85,14 @@ DB_PATH=/tmp/community.db go run .
 | GET/POST | `/borrows` | 借用单列表/借出 |
 | GET | `/borrows/{id}` | 借用单详情 |
 | POST | `/borrows/{id}/return` | 归还 |
+| GET | `/repairs` | 维修单分页检索（`status`、`tool_id`、`borrow_order_id`、`start_date`、`end_date`、分页） |
+| GET | `/repairs/{id}` | 维修单详情 |
+| PATCH/PUT/POST | `/repairs/{id}/status` | 维修状态流转 |
+| GET | `/repairs/{id}/records` | 维修处理记录 |
 | GET | `/stats/today-due` | 今日待还 |
 | GET | `/stats/overdue` | 逾期清单 |
 | GET | `/stats/popular-tools` | 热门工具排行（`limit` 默认 10） |
+| GET | `/stats/repairs` | 维修统计（`start_date`、`end_date`） |
 | GET | `/logs` | 操作记录（`page`、`page_size`） |
 
 ### 工具列表检索参数
@@ -108,6 +117,11 @@ DB_PATH=/tmp/community.db go run .
 
 - 记录 `actual_return_date` 与 `condition`（good/damaged/lost）
 - 自动计算 `overdue_days = max(0, 实际 - 预计)` 天
+- `good` 归还立即恢复可用库存；`lost` 不恢复库存；`damaged` 不直接恢复库存，并在归还事务中创建 `pending` 维修单
+
+### 维修状态与库存
+
+状态流转为 `pending -> repairing -> repaired|scrapped`，待处理或维修中也可取消为 `cancelled`。维修完成时按维修数量恢复 `available`；报废时同步减少工具 `total`。每次流转都会生成处理记录和操作日志。
 - `condition` 为 `damaged` 或 `lost` 时**必须**填写 `remark`
 - `good` 归还恢复全部库存；`lost` 不恢复库存
 - 已归还的单据再次归还返回 1007

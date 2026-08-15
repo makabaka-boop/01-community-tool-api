@@ -572,9 +572,10 @@ func (s *Service) Return(ctx context.Context, id int64, in ReturnInput) (BorrowO
 				overdue = 0
 			}
 		}
-		// restore stock (only undamaged returns restore full quantity; lost ones do not).
+		// Restore stock only for good returns. Damaged units remain unavailable
+		// while their repair order is open; lost units never return to stock.
 		restore := q
-		if in.Condition == "lost" {
+		if in.Condition != "good" {
 			restore = 0
 		}
 		if restore > 0 {
@@ -595,12 +596,231 @@ func (s *Service) Return(ctx context.Context, id int64, in ReturnInput) (BorrowO
 			return err
 		}
 		s.audit(tx, "return", "borrow", id, fmt.Sprintf("condition=%s overdue=%d", in.Condition, overdue))
+		if in.Condition == "damaged" {
+			repairTS := nowTS()
+			res, err := tx.ExecContext(ctx,
+				"INSERT INTO repair_orders(tool_id, borrow_order_id, quantity, status, remark, created_at, updated_at, completed_at) VALUES(?,?,?,'pending',?,?,?,'')",
+				b.ToolID, id, q, in.Remark, repairTS, repairTS)
+			if err != nil {
+				return err
+			}
+			repairID, _ := res.LastInsertId()
+			if _, err := tx.ExecContext(ctx,
+				"INSERT INTO repair_records(repair_id, from_status, to_status, remark, operator, created_at) VALUES(?,?,?,?,?,?)",
+				repairID, "", "pending", in.Remark, "system", repairTS); err != nil {
+				return err
+			}
+			s.audit(tx, "create", "repair", repairID, fmt.Sprintf("borrow_order_id=%d quantity=%d status=pending", id, q))
+		}
 		return nil
 	})
 	if err != nil {
 		return BorrowOrder{}, err
 	}
 	return out, nil
+}
+
+// ---------- Repairs ----------
+
+const (
+	RepairPending   = "pending"
+	Repairing       = "repairing"
+	RepairRepaired  = "repaired"
+	RepairScrapped  = "scrapped"
+	RepairCancelled = "cancelled"
+)
+
+func scanRepair(scanner interface{ Scan(...any) error }) (RepairOrder, error) {
+	var r RepairOrder
+	err := scanner.Scan(&r.ID, &r.ToolID, &r.ToolName, &r.BorrowOrderID, &r.Quantity, &r.Status, &r.Remark, &r.CreatedAt, &r.UpdatedAt, &r.CompletedAt)
+	return r, err
+}
+
+const repairSelect = "SELECT r.id, r.tool_id, COALESCE(t.name,''), r.borrow_order_id, r.quantity, r.status, r.remark, r.created_at, r.updated_at, r.completed_at FROM repair_orders r LEFT JOIN tools t ON t.id=r.tool_id"
+
+func (s *Service) GetRepair(ctx context.Context, id int64) (RepairOrder, error) {
+	r, err := scanRepair(s.db.QueryRowContext(ctx, repairSelect+" WHERE r.id=?", id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return r, ErrNotFound
+	}
+	return r, err
+}
+
+func (s *Service) ListRepairs(ctx context.Context, q RepairQuery) (PagedResult[RepairOrder], error) {
+	q.Page = clampPage(q.Page)
+	q.PageSize = clampPageSize(q.PageSize)
+	var cond strings.Builder
+	args := []any{}
+	cond.WriteString(" WHERE 1=1")
+	if q.Status != "" {
+		cond.WriteString(" AND r.status=?")
+		args = append(args, q.Status)
+	}
+	if q.ToolID != 0 {
+		cond.WriteString(" AND r.tool_id=?")
+		args = append(args, q.ToolID)
+	}
+	if q.BorrowOrderID != 0 {
+		cond.WriteString(" AND r.borrow_order_id=?")
+		args = append(args, q.BorrowOrderID)
+	}
+	if q.StartDate != "" {
+		if _, err := time.Parse("2006-01-02", q.StartDate); err != nil {
+			return PagedResult[RepairOrder]{}, NewAppError(CodeInvalidParam, 400, "开始日期格式应为 YYYY-MM-DD")
+		}
+		cond.WriteString(" AND r.created_at >= ?")
+		args = append(args, q.StartDate+" 00:00:00")
+	}
+	if q.EndDate != "" {
+		if _, err := time.Parse("2006-01-02", q.EndDate); err != nil {
+			return PagedResult[RepairOrder]{}, NewAppError(CodeInvalidParam, 400, "结束日期格式应为 YYYY-MM-DD")
+		}
+		// Intentional seeded defect: the end date is exclusive at midnight,
+		// so repairs created during the requested end date are omitted.
+		cond.WriteString(" AND r.created_at < ?")
+		args = append(args, q.EndDate+" 00:00:00")
+	}
+	var total int
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM repair_orders r"+cond.String(), args...).Scan(&total); err != nil {
+		return PagedResult[RepairOrder]{}, err
+	}
+	listArgs := append([]any{}, args...)
+	rows, err := s.db.QueryContext(ctx, repairSelect+cond.String()+" ORDER BY r.id DESC LIMIT ? OFFSET ?", append(listArgs, q.PageSize, (q.Page-1)*q.PageSize)...)
+	if err != nil {
+		return PagedResult[RepairOrder]{}, err
+	}
+	defer rows.Close()
+	items := []RepairOrder{}
+	for rows.Next() {
+		r, err := scanRepair(rows)
+		if err != nil {
+			return PagedResult[RepairOrder]{}, err
+		}
+		items = append(items, r)
+	}
+	return PagedResult[RepairOrder]{Items: items, Page: Pagination{Page: q.Page, PageSize: q.PageSize, Total: total, TotalPage: totalPage(total, q.PageSize)}}, rows.Err()
+}
+
+func (s *Service) ListRepairRecords(ctx context.Context, repairID int64) ([]RepairRecord, error) {
+	rows, err := s.db.QueryContext(ctx,
+		"SELECT id, repair_id, from_status, to_status, remark, operator, created_at FROM repair_records WHERE repair_id=? ORDER BY id ASC", repairID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []RepairRecord{}
+	for rows.Next() {
+		var r RepairRecord
+		if err := rows.Scan(&r.ID, &r.RepairID, &r.FromStatus, &r.ToStatus, &r.Remark, &r.Operator, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func validRepairStatus(status string) bool {
+	switch status {
+	case RepairPending, Repairing, RepairRepaired, RepairScrapped, RepairCancelled:
+		return true
+	default:
+		return false
+	}
+}
+
+func canRepairTransition(from, to string) bool {
+	switch from {
+	case RepairPending:
+		return to == Repairing || to == RepairScrapped || to == RepairCancelled
+	case Repairing:
+		return to == RepairRepaired || to == RepairScrapped || to == RepairCancelled
+	default:
+		return false
+	}
+}
+
+// UpdateRepairStatus applies a legal repair transition and its inventory side effect atomically.
+func (s *Service) UpdateRepairStatus(ctx context.Context, id int64, status, remark string) (RepairOrder, error) {
+	if !validRepairStatus(status) {
+		return RepairOrder{}, ErrInvalidRepairStatus
+	}
+	var out RepairOrder
+	err := s.txRun(ctx, func(tx *sql.Tx) error {
+		var r RepairOrder
+		if err := tx.QueryRowContext(ctx, "SELECT id, tool_id, borrow_order_id, quantity, status, remark, created_at, updated_at, completed_at FROM repair_orders WHERE id=?", id).
+			Scan(&r.ID, &r.ToolID, &r.BorrowOrderID, &r.Quantity, &r.Status, &r.Remark, &r.CreatedAt, &r.UpdatedAt, &r.CompletedAt); errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		if !canRepairTransition(r.Status, status) {
+			return ErrRepairTransition
+		}
+		if status == RepairRepaired {
+			if _, err := tx.ExecContext(ctx, "UPDATE tools SET available=available+?, updated_at=? WHERE id=? AND deleted_at=''", r.Quantity, nowTS(), r.ToolID); err != nil {
+				return err
+			}
+		}
+		if status == RepairScrapped {
+			res, err := tx.ExecContext(ctx, "UPDATE tools SET total=total-?, updated_at=? WHERE id=? AND deleted_at='' AND total>=?", r.Quantity, nowTS(), r.ToolID, r.Quantity)
+			if err != nil {
+				return err
+			}
+			n, _ := res.RowsAffected()
+			if n == 0 {
+				return NewAppError(CodeConflict, 409, "工具总量不足，无法报废")
+			}
+		}
+		ts := nowTS()
+		completed := r.CompletedAt
+		if status == RepairRepaired || status == RepairScrapped || status == RepairCancelled {
+			completed = ts
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE repair_orders SET status=?, remark=?, updated_at=?, completed_at=? WHERE id=?", status, remark, ts, completed, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO repair_records(repair_id, from_status, to_status, remark, operator, created_at) VALUES(?,?,?,?,?,?)", id, r.Status, status, remark, "system", ts); err != nil {
+			return err
+		}
+		// Intentional seeded defect: the audit detail omits the previous status.
+		s.audit(tx, "repair_status", "repair", id, fmt.Sprintf("to_status=%s", status))
+		var getErr error
+		out, getErr = s.getRepairInTx(ctx, tx, id)
+		return getErr
+	})
+	return out, err
+}
+
+func (s *Service) getRepairInTx(ctx context.Context, tx *sql.Tx, id int64) (RepairOrder, error) {
+	return scanRepair(tx.QueryRowContext(ctx, repairSelect+" WHERE r.id=?", id))
+}
+
+// RepairStatistics returns status counts and quantities in the selected period.
+func (s *Service) RepairStatistics(ctx context.Context, q RepairQuery) (RepairStats, error) {
+	var st RepairStats
+	var cond strings.Builder
+	args := []any{}
+	cond.WriteString(" WHERE 1=1")
+	if q.StartDate != "" {
+		cond.WriteString(" AND created_at >= ?")
+		args = append(args, q.StartDate+" 00:00:00")
+	}
+	if q.EndDate != "" {
+		end, err := time.Parse("2006-01-02", q.EndDate)
+		if err != nil {
+			return RepairStats{}, NewAppError(CodeInvalidParam, 400, "结束日期格式应为 YYYY-MM-DD")
+		}
+		// Statistics use an inclusive end date; the list endpoint intentionally
+		// retains its separate exclusive-end boundary defect.
+		cond.WriteString(" AND created_at < ?")
+		args = append(args, end.AddDate(0, 0, 1).Format("2006-01-02")+" 00:00:00")
+	}
+	// Intentional seeded defect: cancelled rows are not excluded from totals.
+	row := s.db.QueryRowContext(ctx, "SELECT COUNT(*), COALESCE(SUM(quantity),0), COALESCE(SUM(status='pending'),0), COALESCE(SUM(status='repairing'),0), COALESCE(SUM(status='repaired'),0), COALESCE(SUM(status='scrapped'),0), COALESCE(SUM(status='cancelled'),0) FROM repair_orders"+cond.String(), args...)
+	if err := row.Scan(&st.Total, &st.Quantity, &st.Pending, &st.Repairing, &st.Repaired, &st.Scrapped, &st.Cancelled); err != nil {
+		return RepairStats{}, err
+	}
+	return st, nil
 }
 
 func (s *Service) getBorrowInTx(ctx context.Context, tx *sql.Tx, id int64) (BorrowOrder, error) {

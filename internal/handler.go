@@ -357,6 +357,76 @@ func (h *Handler) Return(w http.ResponseWriter, r *http.Request) {
 	WriteOK(w, b)
 }
 
+// ---------- Repairs ----------
+
+func (h *Handler) ListRepairs(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	toolID, _ := strconv.ParseInt(q.Get("tool_id"), 10, 64)
+	borrowID, _ := strconv.ParseInt(q.Get("borrow_order_id"), 10, 64)
+	res, err := h.svc.ListRepairs(r.Context(), RepairQuery{
+		Status: q.Get("status"), ToolID: toolID, BorrowOrderID: borrowID,
+		StartDate: q.Get("start_date"), EndDate: q.Get("end_date"),
+		Page: atoiDef(q.Get("page"), 1), PageSize: atoiDef(q.Get("page_size"), 10),
+	})
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	WriteOK(w, res)
+}
+
+func (h *Handler) GetRepair(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	res, err := h.svc.GetRepair(r.Context(), id)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	WriteOK(w, res)
+}
+
+type repairStatusInput struct {
+	Status string `json:"status"`
+	Remark string `json:"remark"`
+}
+
+func (h *Handler) UpdateRepairStatus(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	var in repairStatusInput
+	if err := ReadJSON(r, &in); err != nil {
+		WriteError(w, err)
+		return
+	}
+	res, err := h.svc.UpdateRepairStatus(r.Context(), id, in.Status, in.Remark)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	WriteOK(w, res)
+}
+
+func (h *Handler) ListRepairRecords(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	items, err := h.svc.ListRepairRecords(r.Context(), id)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	WriteOK(w, items)
+}
+
 // ---------- Stats ----------
 
 func (h *Handler) StatsTodayDue(w http.ResponseWriter, r *http.Request) {
@@ -385,6 +455,16 @@ func (h *Handler) StatsPopularTools(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	WriteOK(w, items)
+}
+
+func (h *Handler) StatsRepairs(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	stats, err := h.svc.RepairStatistics(r.Context(), RepairQuery{StartDate: q.Get("start_date"), EndDate: q.Get("end_date")})
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	WriteOK(w, stats)
 }
 
 // ---------- Logs ----------

@@ -72,6 +72,32 @@ CREATE TABLE IF NOT EXISTS operation_logs (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_logs_entity ON operation_logs(entity_type, entity_id);
+
+CREATE TABLE IF NOT EXISTS repair_orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tool_id INTEGER NOT NULL,
+    borrow_order_id INTEGER NOT NULL UNIQUE,
+    quantity INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    remark TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    completed_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_repairs_status ON repair_orders(status);
+CREATE INDEX IF NOT EXISTS idx_repairs_tool ON repair_orders(tool_id);
+CREATE INDEX IF NOT EXISTS idx_repairs_created ON repair_orders(created_at);
+
+CREATE TABLE IF NOT EXISTS repair_records (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repair_id INTEGER NOT NULL,
+    from_status TEXT NOT NULL DEFAULT '',
+    to_status TEXT NOT NULL,
+    remark TEXT NOT NULL DEFAULT '',
+    operator TEXT NOT NULL DEFAULT 'system',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_repair_records_repair ON repair_records(repair_id, id);
 `
 
 // OpenDB opens (or creates) the SQLite database at path, applies migrations and

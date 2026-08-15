@@ -39,10 +39,23 @@ func NewRouter(h *Handler) http.Handler {
 	mux.HandleFunc("GET "+api+"/borrows/{id}", h.GetBorrow)
 	mux.HandleFunc("POST "+api+"/borrows/{id}/return", h.Return)
 
+	// Damaged tool repairs
+	mux.HandleFunc("GET "+api+"/repairs", h.ListRepairs)
+	mux.HandleFunc("GET "+api+"/repairs/{id}", h.GetRepair)
+	mux.HandleFunc("PATCH "+api+"/repairs/{id}/status", h.UpdateRepairStatus)
+	mux.HandleFunc("PUT "+api+"/repairs/{id}/status", h.UpdateRepairStatus)
+	mux.HandleFunc("POST "+api+"/repairs/{id}/status", h.UpdateRepairStatus)
+	mux.HandleFunc("POST "+api+"/repairs/{id}/transition", h.UpdateRepairStatus)
+	mux.HandleFunc("POST "+api+"/repairs/{id}/process", h.UpdateRepairStatus)
+	mux.HandleFunc("GET "+api+"/repairs/{id}/records", h.ListRepairRecords)
+	mux.HandleFunc("GET "+api+"/repairs/{id}/history", h.ListRepairRecords)
+
 	// Stats
 	mux.HandleFunc("GET "+api+"/stats/today-due", h.StatsTodayDue)
 	mux.HandleFunc("GET "+api+"/stats/overdue", h.StatsOverdue)
 	mux.HandleFunc("GET "+api+"/stats/popular-tools", h.StatsPopularTools)
+	mux.HandleFunc("GET "+api+"/stats/repairs", h.StatsRepairs)
+	mux.HandleFunc("GET "+api+"/stats/repair", h.StatsRepairs)
 
 	// Operation logs (audit)
 	mux.HandleFunc("GET "+api+"/logs", h.ListLogs)
