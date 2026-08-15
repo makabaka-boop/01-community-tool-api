@@ -8,57 +8,121 @@ import (
 func NewRouter(h *Handler) http.Handler {
 	mux := http.NewServeMux()
 
-	mux.HandleFunc("GET /health", h.Health)
+	mux.HandleFunc("/health", methodGuard(http.MethodGet, h.Health))
 
 	const api = "/api/v1"
 
 	// Categories
-	mux.HandleFunc("GET "+api+"/categories", h.ListCategories)
-	mux.HandleFunc("POST "+api+"/categories", h.CreateCategory)
-	mux.HandleFunc("GET "+api+"/categories/{id}", h.GetCategory)
-	mux.HandleFunc("PUT "+api+"/categories/{id}", h.UpdateCategory)
-	mux.HandleFunc("DELETE "+api+"/categories/{id}", h.DeleteCategory)
+	mux.HandleFunc(api+"/categories", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			h.ListCategories(w, r)
+		case http.MethodPost:
+			h.CreateCategory(w, r)
+		default:
+			WriteJSON(w, http.StatusMethodNotAllowed, Envelope{Code: CodeMethodNotAllowed, Message: "方法不允许"})
+		}
+	})
+	mux.HandleFunc(api+"/categories/{id}", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			h.GetCategory(w, r)
+		case http.MethodPut:
+			h.UpdateCategory(w, r)
+		case http.MethodDelete:
+			h.DeleteCategory(w, r)
+		default:
+			WriteJSON(w, http.StatusMethodNotAllowed, Envelope{Code: CodeMethodNotAllowed, Message: "方法不允许"})
+		}
+	})
 
 	// Users
-	mux.HandleFunc("GET "+api+"/users", h.ListUsers)
-	mux.HandleFunc("POST "+api+"/users", h.CreateUser)
-	mux.HandleFunc("GET "+api+"/users/{id}", h.GetUser)
-	mux.HandleFunc("PUT "+api+"/users/{id}", h.UpdateUser)
-	mux.HandleFunc("DELETE "+api+"/users/{id}", h.DeleteUser)
+	mux.HandleFunc(api+"/users", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			h.ListUsers(w, r)
+		case http.MethodPost:
+			h.CreateUser(w, r)
+		default:
+			WriteJSON(w, http.StatusMethodNotAllowed, Envelope{Code: CodeMethodNotAllowed, Message: "方法不允许"})
+		}
+	})
+	mux.HandleFunc(api+"/users/{id}", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			h.GetUser(w, r)
+		case http.MethodPut:
+			h.UpdateUser(w, r)
+		case http.MethodDelete:
+			h.DeleteUser(w, r)
+		default:
+			WriteJSON(w, http.StatusMethodNotAllowed, Envelope{Code: CodeMethodNotAllowed, Message: "方法不允许"})
+		}
+	})
 
 	// Tools
-	mux.HandleFunc("GET "+api+"/tools", h.ListTools)
-	mux.HandleFunc("POST "+api+"/tools", h.CreateTool)
-	mux.HandleFunc("GET "+api+"/tools/{id}", h.GetTool)
-	mux.HandleFunc("PUT "+api+"/tools/{id}", h.UpdateTool)
-	mux.HandleFunc("DELETE "+api+"/tools/{id}", h.DeleteTool)
+	mux.HandleFunc(api+"/tools", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			h.ListTools(w, r)
+		case http.MethodPost:
+			h.CreateTool(w, r)
+		default:
+			WriteJSON(w, http.StatusMethodNotAllowed, Envelope{Code: CodeMethodNotAllowed, Message: "方法不允许"})
+		}
+	})
+	mux.HandleFunc(api+"/tools/{id}", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			h.GetTool(w, r)
+		case http.MethodPut:
+			h.UpdateTool(w, r)
+		case http.MethodDelete:
+			h.DeleteTool(w, r)
+		default:
+			WriteJSON(w, http.StatusMethodNotAllowed, Envelope{Code: CodeMethodNotAllowed, Message: "方法不允许"})
+		}
+	})
 
 	// Borrow / Return
-	mux.HandleFunc("GET "+api+"/borrows", h.ListBorrows)
-	mux.HandleFunc("POST "+api+"/borrows", h.Borrow)
-	mux.HandleFunc("GET "+api+"/borrows/{id}", h.GetBorrow)
-	mux.HandleFunc("POST "+api+"/borrows/{id}/return", h.Return)
+	mux.HandleFunc(api+"/borrows", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			h.ListBorrows(w, r)
+		case http.MethodPost:
+			h.Borrow(w, r)
+		default:
+			WriteJSON(w, http.StatusMethodNotAllowed, Envelope{Code: CodeMethodNotAllowed, Message: "方法不允许"})
+		}
+	})
+	mux.HandleFunc(api+"/borrows/{id}", methodGuard(http.MethodGet, h.GetBorrow))
+	mux.HandleFunc(api+"/borrows/{id}/return", methodGuard(http.MethodPost, h.Return))
 
 	// Damaged tool repairs
-	mux.HandleFunc("GET "+api+"/repairs", h.ListRepairs)
-	mux.HandleFunc("GET "+api+"/repairs/{id}", h.GetRepair)
-	mux.HandleFunc("PATCH "+api+"/repairs/{id}/status", h.UpdateRepairStatus)
-	mux.HandleFunc("PUT "+api+"/repairs/{id}/status", h.UpdateRepairStatus)
-	mux.HandleFunc("POST "+api+"/repairs/{id}/status", h.UpdateRepairStatus)
-	mux.HandleFunc("POST "+api+"/repairs/{id}/transition", h.UpdateRepairStatus)
-	mux.HandleFunc("POST "+api+"/repairs/{id}/process", h.UpdateRepairStatus)
-	mux.HandleFunc("GET "+api+"/repairs/{id}/records", h.ListRepairRecords)
-	mux.HandleFunc("GET "+api+"/repairs/{id}/history", h.ListRepairRecords)
+	mux.HandleFunc(api+"/repairs", methodGuard(http.MethodGet, h.ListRepairs))
+	mux.HandleFunc(api+"/repairs/{id}", methodGuard(http.MethodGet, h.GetRepair))
+	mux.HandleFunc(api+"/repairs/{id}/status", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPatch, http.MethodPut, http.MethodPost:
+			h.UpdateRepairStatus(w, r)
+		default:
+			WriteJSON(w, http.StatusMethodNotAllowed, Envelope{Code: CodeMethodNotAllowed, Message: "方法不允许"})
+		}
+	})
+	mux.HandleFunc(api+"/repairs/{id}/transition", methodGuard(http.MethodPost, h.UpdateRepairStatus))
+	mux.HandleFunc(api+"/repairs/{id}/process", methodGuard(http.MethodPost, h.UpdateRepairStatus))
+	mux.HandleFunc(api+"/repairs/{id}/records", methodGuard(http.MethodGet, h.ListRepairRecords))
+	mux.HandleFunc(api+"/repairs/{id}/history", methodGuard(http.MethodGet, h.ListRepairRecords))
 
 	// Stats
-	mux.HandleFunc("GET "+api+"/stats/today-due", h.StatsTodayDue)
-	mux.HandleFunc("GET "+api+"/stats/overdue", h.StatsOverdue)
-	mux.HandleFunc("GET "+api+"/stats/popular-tools", h.StatsPopularTools)
-	mux.HandleFunc("GET "+api+"/stats/repairs", h.StatsRepairs)
-	mux.HandleFunc("GET "+api+"/stats/repair", h.StatsRepairs)
+	mux.HandleFunc(api+"/stats/today-due", methodGuard(http.MethodGet, h.StatsTodayDue))
+	mux.HandleFunc(api+"/stats/overdue", methodGuard(http.MethodGet, h.StatsOverdue))
+	mux.HandleFunc(api+"/stats/popular-tools", methodGuard(http.MethodGet, h.StatsPopularTools))
+	mux.HandleFunc(api+"/stats/repairs", methodGuard(http.MethodGet, h.StatsRepairs))
+	mux.HandleFunc(api+"/stats/repair", methodGuard(http.MethodGet, h.StatsRepairs))
 
 	// Operation logs (audit)
-	mux.HandleFunc("GET "+api+"/logs", h.ListLogs)
+	mux.HandleFunc(api+"/logs", methodGuard(http.MethodGet, h.ListLogs))
 
 	return mux
 }

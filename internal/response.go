@@ -16,6 +16,7 @@ const (
 	CodeTooManyBorrow       = 1006
 	CodeDuplicateReturn     = 1007
 	CodeConflict            = 1008
+	CodeMethodNotAllowed    = 1009
 	CodeInvalidRepairStatus = 1010
 	CodeRepairTransition    = 1011
 	CodeInternal            = 5000
