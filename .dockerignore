@@ -1,0 +1,9 @@
+.git
+.gitignore
+Dockerfile
+.dockerignore
+community.db
+community.db-*
+/data/
+*.test
+*.out

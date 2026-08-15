@@ -1,0 +1,6 @@
+community.db
+community.db-*
+community.db-*
+/data/
+*.test
+*.out
