@@ -117,6 +117,19 @@ func (s *Service) GetCategory(ctx context.Context, id int64) (Category, error) {
 	return c, err
 }
 
+type rowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func (s *Service) ensureCategoryActive(ctx context.Context, q rowQuerier, id int64) error {
+	var exists int
+	err := q.QueryRowContext(ctx, "SELECT 1 FROM categories WHERE id=? AND deleted_at=''", id).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	return err
+}
+
 type CategoryInput struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
@@ -126,7 +139,34 @@ func (s *Service) CreateCategory(ctx context.Context, in CategoryInput) (Categor
 	if strings.TrimSpace(in.Name) == "" {
 		return Category{}, ErrInvalidParam
 	}
-	c := Category{Name: strings.TrimSpace(in.Name), Description: in.Description, CreatedAt: nowTS()}
+	name := strings.TrimSpace(in.Name)
+	var activeID int64
+	err := s.db.QueryRowContext(ctx, "SELECT id FROM categories WHERE name=? AND deleted_at=''", name).Scan(&activeID)
+	if err == nil {
+		return Category{}, NewAppError(CodeConflict, 409, "分类名称已存在")
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return Category{}, err
+	}
+	ts := nowTS()
+	var deletedID int64
+	err = s.db.QueryRowContext(ctx, "SELECT id FROM categories WHERE name=? AND deleted_at<>''", name).Scan(&deletedID)
+	if err == nil {
+		if _, err := s.db.ExecContext(ctx,
+			"UPDATE categories SET description=?, created_at=?, deleted_at='' WHERE id=?",
+			in.Description, ts, deletedID); err != nil {
+			return Category{}, err
+		}
+		c, err := s.GetCategory(ctx, deletedID)
+		if err == nil {
+			s.audit2(ctx, "create", "category", c.ID, "name="+c.Name)
+		}
+		return c, err
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return Category{}, err
+	}
+	c := Category{Name: name, Description: in.Description, CreatedAt: ts}
 	res, err := s.db.ExecContext(ctx,
 		"INSERT INTO categories(name, description, created_at, deleted_at) VALUES(?,?,?, '')",
 		c.Name, c.Description, c.CreatedAt)
@@ -162,12 +202,23 @@ func (s *Service) UpdateCategory(ctx context.Context, id int64, in CategoryInput
 }
 
 func (s *Service) DeleteCategory(ctx context.Context, id int64) error {
-	// Soft delete; tools keep their historical category_id.
-	_, err := s.db.ExecContext(ctx, "UPDATE categories SET deleted_at=? WHERE id=? AND deleted_at=''", nowTS(), id)
-	if err == nil {
-		s.audit2(ctx, "delete", "category", id, "")
+	var activeTools int
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM tools WHERE category_id=? AND deleted_at=''", id).Scan(&activeTools); err != nil {
+		return err
 	}
-	return err
+	if activeTools > 0 {
+		return NewAppError(CodeConflict, 409, fmt.Sprintf("存在 %d 个工具仍引用该分类，无法删除", activeTools))
+	}
+	res, err := s.db.ExecContext(ctx, "UPDATE categories SET deleted_at=? WHERE id=? AND deleted_at=''", nowTS(), id)
+	if err != nil {
+		return err
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		return ErrNotFound
+	}
+	s.audit2(ctx, "delete", "category", id, "")
+	return nil
 }
 
 // audit2 logs outside a transaction (for simple CRUD).
@@ -183,20 +234,21 @@ func (s *Service) ListUsers(ctx context.Context, q BorrowQuery) (PagedResult[Use
 	q.Page = clampPage(q.Page)
 	q.PageSize = clampPageSize(q.PageSize)
 	var total int
-	countSQL := "SELECT COUNT(*) FROM users WHERE deleted_at=''"
+	var where strings.Builder
+	where.WriteString(" WHERE u.deleted_at=''")
 	args := []any{}
 	if q.Status == "enabled" || q.Status == "disabled" {
-		countSQL += " AND enabled=?"
+		where.WriteString(" AND u.enabled=?")
 		args = append(args, q.Status == "enabled")
 	}
 	if q.UserID != 0 {
-		countSQL += " AND id=?"
+		where.WriteString(" AND u.id=?")
 		args = append(args, q.UserID)
 	}
-	if err := s.db.QueryRowContext(ctx, countSQL, args...).Scan(&total); err != nil {
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM users u"+where.String(), args...).Scan(&total); err != nil {
 		return PagedResult[User]{}, err
 	}
-	listSQL := "SELECT u.id, u.name, u.phone, u.enabled, COALESCE(c.score," + itoa(CreditBaseScore) + "), u.created_at, u.updated_at FROM users u LEFT JOIN credit_accounts c ON c.user_id=u.id WHERE u.deleted_at=''"
+	listSQL := "SELECT u.id, u.name, u.phone, u.enabled, COALESCE(c.score," + itoa(CreditBaseScore) + "), u.created_at, u.updated_at FROM users u LEFT JOIN credit_accounts c ON c.user_id=u.id" + where.String()
 	args2 := append([]any{}, args...)
 	listSQL += " ORDER BY u.id DESC LIMIT ? OFFSET ?"
 	args2 = append(args2, q.PageSize, (q.Page-1)*q.PageSize)
@@ -306,11 +358,16 @@ func (s *Service) UpdateUser(ctx context.Context, id int64, in UserInput) (User,
 }
 
 func (s *Service) DeleteUser(ctx context.Context, id int64) error {
-	_, err := s.db.ExecContext(ctx, "UPDATE users SET deleted_at=?, updated_at=? WHERE id=? AND deleted_at=''", nowTS(), nowTS(), id)
-	if err == nil {
-		s.audit2(ctx, "delete", "user", id, "")
+	res, err := s.db.ExecContext(ctx, "UPDATE users SET deleted_at=?, updated_at=? WHERE id=? AND deleted_at=''", nowTS(), nowTS(), id)
+	if err != nil {
+		return err
 	}
-	return err
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		return ErrNotFound
+	}
+	s.audit2(ctx, "delete", "user", id, "")
+	return nil
 }
 
 // ---------- Tools ----------
@@ -399,13 +456,16 @@ func (s *Service) CreateTool(ctx context.Context, in ToolInput) (Tool, error) {
 	if in.CategoryID == 0 {
 		return Tool{}, NewAppError(CodeInvalidParam, 400, "分类ID不能为空")
 	}
+	if err := s.ensureCategoryActive(ctx, s.db, in.CategoryID); err != nil {
+		return Tool{}, err
+	}
 	if in.Total < 1 {
 		in.Total = 1
 	}
 	ts := nowTS()
 	res, err := s.db.ExecContext(ctx,
-		"INSERT INTO tools(name, category_id, total, available, description, created_at, updated_at, deleted_at) VALUES(?,?,?,?,?,?,'','')",
-		strings.TrimSpace(in.Name), in.CategoryID, in.Total, in.Total, in.Description, ts)
+		"INSERT INTO tools(name, category_id, total, available, description, created_at, updated_at, deleted_at) VALUES(?,?,?,?,?,?,?,'')",
+		strings.TrimSpace(in.Name), in.CategoryID, in.Total, in.Total, in.Description, ts, ts)
 	if err != nil {
 		return Tool{}, err
 	}
@@ -425,22 +485,31 @@ func (s *Service) UpdateTool(ctx context.Context, id int64, in ToolInput) (Tool,
 	if in.CategoryID == 0 {
 		in.CategoryID = existing.CategoryID
 	}
-	// total may change; available adjusts by the same delta, but never below 0.
+	if err := s.ensureCategoryActive(ctx, s.db, in.CategoryID); err != nil {
+		return Tool{}, err
+	}
+	// total may change; available adjusts by the same delta. Refuse changes
+	// that would make the current unavailable quantity exceed the new total.
 	newTotal := in.Total
 	if newTotal < 1 {
 		newTotal = existing.Total
 	}
 	delta := newTotal - existing.Total
-	newAvailable := existing.Available + delta
-	if newAvailable < 0 {
-		newAvailable = 0
+	unavailable := existing.Total - existing.Available
+	if newTotal < unavailable {
+		return Tool{}, NewAppError(CodeConflict, 409, "工具总库存不能低于已占用数量")
 	}
-	_, err = s.db.ExecContext(ctx,
-		"UPDATE tools SET name=?, category_id=?, total=?, available=?, description=?, updated_at=? WHERE id=? AND deleted_at=''",
-		strings.TrimSpace(in.Name), in.CategoryID, newTotal, newAvailable, in.Description, nowTS(), id)
+	res, err := s.db.ExecContext(ctx,
+		"UPDATE tools SET name=?, category_id=?, total=?, available=available+?, description=?, updated_at=? WHERE id=? AND deleted_at='' AND total=? AND available=?",
+		strings.TrimSpace(in.Name), in.CategoryID, newTotal, delta, in.Description, nowTS(), id, existing.Total, existing.Available)
 	if err != nil {
 		return Tool{}, err
 	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		return Tool{}, NewAppError(CodeConflict, 409, "工具库存已变化，请重试")
+	}
+	newAvailable := existing.Available + delta
 	s.audit2(ctx, "update", "tool", id, fmt.Sprintf("total %d->%d avail %d->%d", existing.Total, newTotal, existing.Available, newAvailable))
 	return s.GetTool(ctx, id)
 }
@@ -455,11 +524,16 @@ func (s *Service) DeleteTool(ctx context.Context, id int64) error {
 	if open > 0 {
 		return NewAppError(CodeConflict, 409, fmt.Sprintf("存在 %d 笔未归还借用，无法删除", open))
 	}
-	_, err := s.db.ExecContext(ctx, "UPDATE tools SET deleted_at=?, updated_at=? WHERE id=? AND deleted_at=''", nowTS(), nowTS(), id)
-	if err == nil {
-		s.audit2(ctx, "delete", "tool", id, "")
+	res, err := s.db.ExecContext(ctx, "UPDATE tools SET deleted_at=?, updated_at=? WHERE id=? AND deleted_at=''", nowTS(), nowTS(), id)
+	if err != nil {
+		return err
 	}
-	return err
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		return ErrNotFound
+	}
+	s.audit2(ctx, "delete", "tool", id, "")
+	return nil
 }
 
 // ---------- Borrow / Return (transactional) ----------
@@ -477,11 +551,18 @@ func (s *Service) Borrow(ctx context.Context, in BorrowInput) (BorrowOrder, erro
 	if in.UserID == 0 || in.ToolID == 0 {
 		return BorrowOrder{}, ErrInvalidParam
 	}
-	if in.Quantity < 1 {
+	if in.Quantity < 0 {
+		return BorrowOrder{}, ErrInvalidParam
+	}
+	if in.Quantity == 0 {
 		in.Quantity = 1
 	}
 	if in.BorrowDate == "" {
 		in.BorrowDate = todayDate()
+	}
+	borrowDate, err := time.Parse("2006-01-02", in.BorrowDate)
+	if err != nil {
+		return BorrowOrder{}, NewAppError(CodeInvalidParam, 400, "借用日期格式应为 YYYY-MM-DD")
 	}
 	if in.ExpectedReturnDate == "" {
 		return BorrowOrder{}, NewAppError(CodeInvalidParam, 400, "预计归还日期不能为空")
@@ -492,6 +573,9 @@ func (s *Service) Borrow(ctx context.Context, in BorrowInput) (BorrowOrder, erro
 	}
 	if exp.Format("2006-01-02") < todayDate() {
 		return BorrowOrder{}, ErrDateTooEarly
+	}
+	if borrowDate.After(exp) {
+		return BorrowOrder{}, NewAppError(CodeInvalidParam, 400, "借用日期不能晚于预计归还日期")
 	}
 
 	var order BorrowOrder
@@ -609,6 +693,14 @@ func (s *Service) Return(ctx context.Context, id int64, in ReturnInput) (BorrowO
 		}
 		if b.Status == "returned" {
 			return ErrDuplicateReturn
+		}
+		actualDate, _ := time.Parse("2006-01-02", in.ActualReturnDate)
+		borrowDate, err := time.Parse("2006-01-02", b.BorrowDate)
+		if err != nil {
+			return err
+		}
+		if actualDate.Before(borrowDate) {
+			return NewAppError(CodeInvalidParam, 400, "实际归还日期不能早于借用日期")
 		}
 		// overdue days: only count if actual > expected.
 		overdue := 0
@@ -952,22 +1044,20 @@ func (s *Service) GetUserCredit(ctx context.Context, userID int64) (CreditAccoun
 }
 
 // ListCreditTransactions returns a paginated list of credit flow records.
-//
-// NOTE (defect a): the `type` filter narrows the returned rows but is NOT
-// applied to the COUNT(*) used for the paging total, so page.total counts all
-// of the user's transactions regardless of the type filter. This is an
-// intentional pre-placed defect.
 func (s *Service) ListCreditTransactions(ctx context.Context, q CreditQuery) (PagedResult[CreditTransaction], error) {
 	q.Page = clampPage(q.Page)
 	q.PageSize = clampPageSize(q.PageSize)
 
-	// DEFECT (a): total ignores the type filter.
 	var total int
 	countSQL := "SELECT COUNT(*) FROM credit_transactions WHERE 1=1"
 	countArgs := []any{}
 	if q.UserID != 0 {
 		countSQL += " AND user_id=?"
 		countArgs = append(countArgs, q.UserID)
+	}
+	if q.Type != "" {
+		countSQL += " AND type=?"
+		countArgs = append(countArgs, q.Type)
 	}
 	if err := s.db.QueryRowContext(ctx, countSQL, countArgs...).Scan(&total); err != nil {
 		return PagedResult[CreditTransaction]{}, err
@@ -1003,10 +1093,6 @@ func (s *Service) ListCreditTransactions(ctx context.Context, q CreditQuery) (Pa
 
 // AdjustCredit applies a manual points adjustment to a user. The change is
 // recorded as a credit transaction and an audit log entry is written.
-//
-// NOTE (defect c): the audit log entry records only the delta, omitting the
-// adjustment reason supplied by the caller. This is an intentional
-// pre-placed defect.
 func (s *Service) AdjustCredit(ctx context.Context, in AdjustInput) (CreditAccount, error) {
 	if in.UserID == 0 {
 		return CreditAccount{}, ErrInvalidParam
@@ -1032,8 +1118,7 @@ func (s *Service) AdjustCredit(ctx context.Context, in AdjustInput) (CreditAccou
 		if berr != nil {
 			return berr
 		}
-		// DEFECT (c): the audit detail records the delta but NOT the reason.
-		if err := s.audit(tx, "adjust", "credit", in.UserID, fmt.Sprintf("delta=%+d", in.Delta)); err != nil {
+		if err := s.audit(tx, "adjust", "credit", in.UserID, fmt.Sprintf("delta=%+d reason=%s", in.Delta, strings.TrimSpace(in.Reason))); err != nil {
 			return err
 		}
 		return nil
@@ -1046,20 +1131,15 @@ func (s *Service) AdjustCredit(ctx context.Context, in AdjustInput) (CreditAccou
 }
 
 // CreditRanking returns users ranked by current credit score, descending.
-//
-// NOTE (defect b): the query orders only by score DESC with no tiebreaker, so
-// users sharing a score are returned in an undefined (rowid/insertion) order.
-// This is an intentional pre-placed defect.
 func (s *Service) CreditRanking(ctx context.Context, limit int) ([]CreditAccount, error) {
 	if limit < 1 || limit > 100 {
 		limit = 10
 	}
-	// DEFECT (b): no secondary sort key for tied scores.
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT c.user_id, COALESCE(u.name,''), c.score, c.created_at, c.updated_at
 		 FROM credit_accounts c LEFT JOIN users u ON u.id=c.user_id
 		 WHERE u.deleted_at=''
-		 ORDER BY c.score DESC LIMIT ?`, limit)
+		 ORDER BY c.score DESC, u.name ASC, c.user_id ASC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}

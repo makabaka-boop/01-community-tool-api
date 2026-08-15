@@ -7,17 +7,18 @@ import (
 
 // Standard business error codes.
 const (
-	CodeOK              = 0
-	CodeInvalidParam    = 1001
-	CodeNotFound        = 1002
-	CodeUserDisabled    = 1003
-	CodeNoStock         = 1004
-	CodeDateTooEarly    = 1005
-	CodeTooManyBorrow   = 1006
-	CodeDuplicateReturn = 1007
-	CodeConflict        = 1008
-	CodeLowCredit       = 1010 // 信用积分不足，无法借用
-	CodeInternal        = 5000
+	CodeOK               = 0
+	CodeInvalidParam     = 1001
+	CodeNotFound         = 1002
+	CodeUserDisabled     = 1003
+	CodeNoStock          = 1004
+	CodeDateTooEarly     = 1005
+	CodeTooManyBorrow    = 1006
+	CodeDuplicateReturn  = 1007
+	CodeConflict         = 1008
+	CodeMethodNotAllowed = 1009
+	CodeLowCredit        = 1010 // 信用积分不足，无法借用
+	CodeInternal         = 5000
 )
 
 // AppError carries a business error code, message and HTTP status.
